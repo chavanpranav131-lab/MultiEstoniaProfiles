@@ -1,5 +1,5 @@
 """
-Estonian MFA booking monitor - v6 (2Captcha API Automated with Page Verification & Error Screenshots)
+Estonian MFA booking monitor - v6 (2Captcha API Automated with Full Page Screenshots)
 """
 import os, re, sys, time, requests
 from twocaptcha import TwoCaptcha
@@ -13,7 +13,7 @@ AUTOFILL = os.environ.get("AUTOFILL", "0") == "1"
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
 CITY = os.environ.get("CITY", "New Delhi")
 SERVICE_MATCH = os.environ.get("SERVICE_MATCH", "Long-stay")
-NOTE_TEXT = os.environ.get("NOTE_TEXT", "Long-stay visa (D-visa) application")
+NOTE_TEXT = os.environ.get("NOTE_TEXT", "Long-stay visa (D-visa) application")  # <-- Update your note here
 LOOP_SECONDS = int(os.environ.get("LOOP_SECONDS", "0"))
 INTERVAL = int(os.environ.get("INTERVAL_SECONDS", "60"))
 REALERT = int(os.environ.get("REALERT_SECONDS", "900"))
@@ -195,13 +195,16 @@ def pick_first_slot(page):
 def autofill_flow(page, service_label):
     page.locator("#broneering_toiming").select_option(label=service_label)
 
-    # Page 1 -> 2Captcha -> Next -> Verify Page 2 advance (up to 3 tries)
+    # Page 1 -> 2Captcha -> Screenshot -> Next -> Verify Page 2 advance (up to 3 tries)
     success = False
     for attempt in range(1, 4):
         print(f"Page 1 CAPTCHA attempt {attempt}/3")
         captcha_id = solve_captcha_with_2captcha(page, f"page1_attempt_{attempt}")
         if not captcha_id:
             continue
+
+        snap(page, f"page1_filled_attempt_{attempt}")
+        send_photo(page.screenshot(full_page=True), f"Page 1 filled by script (attempt {attempt}/3)")
 
         click_next(page, "next page")
         page.wait_for_timeout(2000)
@@ -232,13 +235,13 @@ def autofill_flow(page, service_label):
         notify("Auto-fill failed: Page 1 CAPTCHA rejected after 3 attempts.")
         return False
 
-    # Page 2 -> Personal details
+    # Page 2 -> Personal details -> Screenshot
     try:
-        snap(page, "page2")
         for key, val in PROFILE.items():
             if not val:
                 raise RuntimeError(f"missing env value for '{key}'")
             fill_field(page, key, val)
+        snap(page, "page2_filled")
         send_photo(page.screenshot(full_page=True), "Page 2 filled by script (2Captcha)")
         click_next(page, "next page")
     except Exception as e:
@@ -250,14 +253,14 @@ def autofill_flow(page, service_label):
             pass
         raise e
 
-    # Page 3 -> Date, time, note, captcha, book
-    snap(page, "page3")
+    # Page 3 -> Date, time, note -> Screenshot -> Final CAPTCHA -> Book
     pick_first_slot(page)
     note = page.get_by_label(re.compile("specifying information", re.I))
     if note.count() == 0:
         note = page.locator("textarea")
     note.first.fill(NOTE_TEXT[:250])
-    send_photo(page.screenshot(full_page=True), "Page 3: date, time and note chosen")
+    snap(page, "page3_filled")
+    send_photo(page.screenshot(full_page=True), "Page 3 filled: date, time and note chosen")
 
     if DRY_RUN:
         notify("REHEARSAL OK: all steps worked with 2Captcha. Stopped BEFORE final CAPTCHA.")
@@ -271,7 +274,9 @@ def autofill_flow(page, service_label):
         if not captcha_id:
             continue
 
-        snap(page, "before_submit")
+        snap(page, f"before_submit_attempt_{attempt}")
+        send_photo(page.screenshot(full_page=True), f"Page 3 ready to submit with final CAPTCHA (attempt {attempt}/3)")
+
         click_next(page, "book the appointment")
         page.wait_for_timeout(2000)
 
@@ -300,6 +305,7 @@ def autofill_flow(page, service_label):
         return False
 
     snap(page, "result")
+    send_photo(page.screenshot(full_page=True), "CONFIRMED: Final booking confirmation page")
     body = page.inner_text("body")[:600].replace("\n", " ")
     notify(f"Booking submitted automatically via 2Captcha! Page says: {body}")
     return True
