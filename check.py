@@ -13,7 +13,8 @@ AUTOFILL = os.environ.get("AUTOFILL", "0") == "1"
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
 CITY = os.environ.get("CITY", "New Delhi")
 SERVICE_MATCH = os.environ.get("SERVICE_MATCH", "Long-stay")
-NOTE_TEXT = os.environ.get("NOTE_TEXT", "Long-stay visa (D-visa) application")  # <-- Update your note here
+NOTE_TEXT = os.environ.get("NOTE_TEXT", "Estonia D Visa - Employment with JTK POWER FINMEC ESTONIA AS (Reg. Code: 10102919) through HANSA WORKER
+OÜ.")  # <-- Update your note here
 LOOP_SECONDS = int(os.environ.get("LOOP_SECONDS", "0"))
 INTERVAL = int(os.environ.get("INTERVAL_SECONDS", "60"))
 REALERT = int(os.environ.get("REALERT_SECONDS", "900"))
