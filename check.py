@@ -1,14 +1,13 @@
 """
-Estonian MFA booking monitor - v5 (OCR Automated with Page Verification & Error Screenshots)
+Estonian MFA booking monitor - v6 (2Captcha API Automated with Page Verification & Error Screenshots)
 """
 import os, re, sys, time, requests
-import cv2
-import pytesseract
-from PIL import Image
+from twocaptcha import TwoCaptcha
 from playwright.sync_api import sync_playwright
 
 TOKEN = os.environ["TG_TOKEN"]
 CHAT_IDS = [c.strip() for c in os.environ["TG_CHAT_ID"].split(",") if c.strip()]
+TWOCAPTCHA_API_KEY = os.environ["TWOCAPTCHA_API_KEY"]
 TEST_MODE = os.environ.get("TEST_MODE") == "1"
 AUTOFILL = os.environ.get("AUTOFILL", "0") == "1"
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
@@ -22,6 +21,8 @@ URL = "https://broneering.mfa.ee/en/"
 API = f"https://api.telegram.org/bot{TOKEN}"
 OUT = "debug"
 os.makedirs(OUT, exist_ok=True)
+
+solver = TwoCaptcha(TWOCAPTCHA_API_KEY)
 
 PROFILE = {
     "first name": os.environ.get("FIRST_NAME", ""),
@@ -133,35 +134,34 @@ def captcha_image(page):
     return loc.first
 
 
-def solve_captcha_with_ocr(page, stage):
+def solve_captcha_with_2captcha(page, stage):
     try:
         page.wait_for_timeout(1000)
         img_el = captcha_image(page)
         captcha_path = f"{OUT}/captcha_{stage}.png"
         img_el.screenshot(path=captcha_path)
 
-        img = cv2.imread(captcha_path)
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        _, thresh = cv2.threshold(gray, 140, 255, cv2.THRESH_BINARY_INV)
-        
-        processed_path = f"{OUT}/processed_{stage}.png"
-        cv2.imwrite(processed_path, thresh)
+        result = solver.normal(captcha_path, caseSensitive=1)
+        captcha_text = result.get("code", "").strip()
+        captcha_id = result.get("captchaId")
 
-        custom_config = r'--oem 3 --psm 8 -c tessedit_char_whitelist=abcdefghijklmnopqrstuvwxyz0123456789'
-        captcha_text = pytesseract.image_to_string(Image.open(processed_path), config=custom_config).strip()
-        
-        print(f"[{stage}] OCR detected text: '{captcha_text}'")
+        print(f"[{stage}] 2Captcha solved text: '{captcha_text}' (ID: {captcha_id})")
 
         if len(captcha_text) >= 3:
             captcha_input(page).fill(captcha_text)
-            return True
+            return captcha_id
         else:
+            if captcha_id:
+                try:
+                    solver.report(captcha_id, False)
+                except Exception:
+                    pass
             refresh_btn = page.get_by_role("button", name=re.compile("Uuenda|refresh|reload", re.I))
             if refresh_btn.count() > 0:
                 refresh_btn.first.click()
     except Exception as e:
-        print(f"OCR error on {stage}: {e}")
-    return False
+        print(f"2Captcha error on {stage}: {e}")
+    return None
 
 
 def click_next(page, name_pat="next page|book the appointment"):
@@ -195,23 +195,32 @@ def pick_first_slot(page):
 def autofill_flow(page, service_label):
     page.locator("#broneering_toiming").select_option(label=service_label)
 
-    # Page 1 -> OCR CAPTCHA -> Next -> Verify Page 2 advance (up to 3 tries)
+    # Page 1 -> 2Captcha -> Next -> Verify Page 2 advance (up to 3 tries)
     success = False
     for attempt in range(1, 4):
         print(f"Page 1 CAPTCHA attempt {attempt}/3")
-        if not solve_captcha_with_ocr(page, f"page1_attempt_{attempt}"):
+        captcha_id = solve_captcha_with_2captcha(page, f"page1_attempt_{attempt}")
+        if not captcha_id:
             continue
-        
+
         click_next(page, "next page")
         page.wait_for_timeout(2000)
 
         # Verify page advanced to page 2 (checking for inputs)
         is_page2 = page.locator("input[type='text'], input[type='email'], input[type='tel'], input:not([type])").count() >= 3
         if is_page2:
+            try:
+                solver.report(captcha_id, True)
+            except Exception:
+                pass
             success = True
             break
         else:
             print(f"Page 1 CAPTCHA rejected or didn't advance (attempt {attempt}).")
+            try:
+                solver.report(captcha_id, False)
+            except Exception:
+                pass
             snap(page, f"page1_failed_attempt_{attempt}")
             try:
                 with open(f"{OUT}/page1_failed_attempt_{attempt}.png", "rb") as f:
@@ -230,7 +239,7 @@ def autofill_flow(page, service_label):
             if not val:
                 raise RuntimeError(f"missing env value for '{key}'")
             fill_field(page, key, val)
-        send_photo(page.screenshot(full_page=True), "Page 2 filled by script (OCR)")
+        send_photo(page.screenshot(full_page=True), "Page 2 filled by script (2Captcha)")
         click_next(page, "next page")
     except Exception as e:
         snap(page, "page2_error")
@@ -249,27 +258,36 @@ def autofill_flow(page, service_label):
         note = page.locator("textarea")
     note.first.fill(NOTE_TEXT[:250])
     send_photo(page.screenshot(full_page=True), "Page 3: date, time and note chosen")
-    
+
     if DRY_RUN:
-        notify("REHEARSAL OK: all steps worked with OCR. Stopped BEFORE final CAPTCHA.")
+        notify("REHEARSAL OK: all steps worked with 2Captcha. Stopped BEFORE final CAPTCHA.")
         return True
 
     # Final CAPTCHA loop (up to 3 tries)
     success_final = False
     for attempt in range(1, 4):
         print(f"Final CAPTCHA attempt {attempt}/3")
-        if not solve_captcha_with_ocr(page, f"final_attempt_{attempt}"):
+        captcha_id = solve_captcha_with_2captcha(page, f"final_attempt_{attempt}")
+        if not captcha_id:
             continue
-        
+
         snap(page, "before_submit")
         click_next(page, "book the appointment")
         page.wait_for_timeout(2000)
 
         body_text = page.inner_text("body").lower()
         if "booked" in body_text or "confirmation" in body_text or "success" in body_text:
+            try:
+                solver.report(captcha_id, True)
+            except Exception:
+                pass
             success_final = True
             break
         else:
+            try:
+                solver.report(captcha_id, False)
+            except Exception:
+                pass
             snap(page, f"final_failed_attempt_{attempt}")
             try:
                 with open(f"{OUT}/final_failed_attempt_{attempt}.png", "rb") as f:
@@ -283,7 +301,7 @@ def autofill_flow(page, service_label):
 
     snap(page, "result")
     body = page.inner_text("body")[:600].replace("\n", " ")
-    notify(f"Booking submitted automatically via OCR! Page says: {body}")
+    notify(f"Booking submitted automatically via 2Captcha! Page says: {body}")
     return True
 
 
@@ -342,7 +360,7 @@ def main():
                                             booked = True
                                             open(f"{OUT}/booked.flag", "w").write("1")
                                         else:
-                                            notify("Auto-fill stopped (OCR failed). Book manually.")
+                                            notify("Auto-fill stopped (2Captcha failed). Book manually.")
                                     except Exception as e:
                                         snap(page, "autofill_error")
                                         try:
