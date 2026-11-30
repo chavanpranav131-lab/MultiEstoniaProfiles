@@ -37,12 +37,7 @@ jobs:
           python-version: "3.11"
           cache: pip
 
-      - name: Install System Dependencies (Tesseract OCR)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y tesseract-ocr
-
-      - run: pip install playwright requests opencv-python-headless pytesseract pillow
+      - run: pip install -r requirements.txt
       - run: playwright install --with-deps chromium
 
       - name: Monitor loop
@@ -50,6 +45,7 @@ jobs:
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          TWOCAPTCHA_API_KEY: ${{ secrets.TWOCAPTCHA_API_KEY }}
           TEST_MODE: ${{ github.event.inputs.test }}
           DRY_RUN: ${{ github.event.inputs.rehearsal }}
           CITY: ${{ github.event.inputs.city || 'New Delhi' }}
