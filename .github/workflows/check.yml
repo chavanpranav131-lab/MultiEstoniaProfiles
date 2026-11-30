@@ -52,7 +52,7 @@ jobs:
           SERVICE_MATCH: "Long-stay"
           AUTOFILL: ${{ github.event.inputs.rehearsal == '1' && '1' || secrets.AUTOFILL }}
           LOOP_SECONDS: ${{ github.event.inputs.rehearsal == '1' && '0' || '19800' }}
-          INTERVAL_SECONDS: "60"
+          INTERVAL_SECONDS: "1"
           REALERT_SECONDS: "900"
           FIRST_NAME: ${{ secrets.FIRST_NAME }}
           SURNAME: ${{ secrets.SURNAME }}
