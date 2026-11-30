@@ -1,5 +1,5 @@
 """
-Estonian MFA booking monitor - v6 (2Captcha API Automated with Full Page Screenshots)
+Estonian MFA booking monitor - v6.1 (Option A: Fast Poll + 2Captcha + Full Page Screenshots)
 """
 import os, re, sys, time, requests
 from twocaptcha import TwoCaptcha
@@ -13,9 +13,9 @@ AUTOFILL = os.environ.get("AUTOFILL", "0") == "1"
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
 CITY = os.environ.get("CITY", "New Delhi")
 SERVICE_MATCH = os.environ.get("SERVICE_MATCH", "Long-stay")
-NOTE_TEXT = os.environ.get("NOTE_TEXT", "Estonia D Visa - Employment with JTK POWER FINMEC ESTONIA AS (Reg. Code: 10102919) through HANSA WORKER OÜ.")  # <-- Update your note here
+NOTE_TEXT = os.environ.get("NOTE_TEXT", "Long-stay visa (D-visa) application")  # <-- Update your New Delhi note here
 LOOP_SECONDS = int(os.environ.get("LOOP_SECONDS", "0"))
-INTERVAL = int(os.environ.get("INTERVAL_SECONDS", "60"))
+INTERVAL = float(os.environ.get("INTERVAL_SECONDS", "1"))
 REALERT = int(os.environ.get("REALERT_SECONDS", "900"))
 URL = "https://broneering.mfa.ee/en/"
 API = f"https://api.telegram.org/bot{TOKEN}"
@@ -76,15 +76,21 @@ def get_services(page, city):
     if label is None:
         print(f"Representation containing '{city}' not found in dropdown.")
         return None
-    sel.select_option(label=label)
-    services = []
-    for _ in range(10):
-        page.wait_for_timeout(1000)
-        opts = [o.strip() for o in page.locator("#broneering_toiming option").all_inner_texts()]
-        services = [o for o in opts if o]
-        if services:
-            break
-    return services
+
+    try:
+        with page.expect_response(lambda r: "broneering" in r.url and r.status == 200, timeout=5000):
+            sel.select_option(label=label)
+        page.wait_for_timeout(150)
+    except Exception:
+        sel.select_option(label=label)
+        for _ in range(12):
+            page.wait_for_timeout(250)
+            opts = [o.strip() for o in page.locator("#broneering_toiming option").all_inner_texts()]
+            if [o for o in opts if o]:
+                break
+
+    opts = [o.strip() for o in page.locator("#broneering_toiming option").all_inner_texts()]
+    return [o for o in opts if o]
 
 
 def fill_field(page, key, value):
@@ -387,7 +393,7 @@ def main():
                 break
             if time.time() - start + INTERVAL > LOOP_SECONDS:
                 break
-            time.sleep(max(1, INTERVAL - (time.time() - t0)))
+            time.sleep(max(1.0, INTERVAL - (time.time() - t0)))
 
         browser.close()
 
