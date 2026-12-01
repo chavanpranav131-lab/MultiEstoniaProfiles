@@ -3,8 +3,8 @@
 ## Backend and dashboard
 
 The FastAPI backend serves the profile dashboard at `/` and its API under `/api`.
-For local development, create `backend/.env` from `backend/.env.example`, set
-`DATABASE_URL` and a strong `API_SECRET`, then run:
+For local development, the example config uses SQLite so no separate database
+server is needed. From the repository root, run:
 
 ```powershell
 cd backend
@@ -12,8 +12,12 @@ py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 Copy-Item .env.example .env
+notepad .env
 uvicorn main:app --host 127.0.0.1 --port 8000 --reload
 ```
+
+Replace the example `API_SECRET` with a strong random value before using runner
+endpoints. The SQLite database is created as `backend/visa_bot.db`.
 
 Open `http://127.0.0.1:8000`. The dashboard supports creating, editing, starting,
 stopping, and deleting profiles. Running profiles must be stopped before deletion.

@@ -7,7 +7,10 @@ load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 if not DATABASE_URL:
-    raise RuntimeError("DATABASE_URL is not set")
+    raise RuntimeError(
+        "DATABASE_URL is not set. Copy backend/.env.example to backend/.env "
+        "and set DATABASE_URL before starting the backend."
+    )
 
 # Render / some hosted Postgres providers use postgres:// instead of postgresql://
 if DATABASE_URL.startswith("postgres://"):
