@@ -6,6 +6,9 @@ on:
 
   workflow_dispatch:
     inputs:
+      profile_id:
+        description: "Applicant profile ID"
+        default: "applicant_1"
       test:
         description: "Send test message only (1 = yes)"
         default: "0"
@@ -46,6 +49,9 @@ jobs:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           TWOCAPTCHA_API_KEY: ${{ secrets.TWOCAPTCHA_API_KEY }}
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+          API_SECRET: ${{ secrets.API_SECRET }}
+          PROFILE_ID: ${{ github.event.inputs.profile_id || 'applicant_1' }}
           TEST_MODE: ${{ github.event.inputs.test }}
           DRY_RUN: ${{ github.event.inputs.rehearsal }}
           CITY: ${{ github.event.inputs.city || 'New Delhi' }}

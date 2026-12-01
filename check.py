@@ -18,6 +18,10 @@ LOOP_SECONDS = int(os.environ.get("LOOP_SECONDS", "0"))
 INTERVAL = float(os.environ.get("INTERVAL_SECONDS", "1"))
 REALERT = int(os.environ.get("REALERT_SECONDS", "900"))
 URL = "https://broneering.mfa.ee/en/"
+BACKEND_URL = os.environ.get("BACKEND_URL", "").rstrip("/")
+API_SECRET = os.environ.get("API_SECRET", "")
+PROFILE_ID = os.environ.get("PROFILE_ID", "applicant_1")
+ACTIVE_RUN_ID = os.environ.get("GITHUB_RUN_ID")
 API = f"https://api.telegram.org/bot{TOKEN}"
 OUT = "debug"
 os.makedirs(OUT, exist_ok=True)
@@ -34,6 +38,69 @@ PROFILE = {
 }
 
 telegram_failed = False
+
+
+def backend_headers():
+    return {"Authorization": f"Bearer {API_SECRET}"}
+
+
+def load_backend_profile():
+    if not BACKEND_URL or not API_SECRET:
+        return
+
+    try:
+        response = requests.get(
+            f"{BACKEND_URL}/api/profile",
+            headers=backend_headers(),
+            params={"id": PROFILE_ID},
+            timeout=30,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except requests.RequestException as exc:
+        print(f"Could not load backend profile: {exc}")
+        return
+
+    if not payload.get("enabled"):
+        print(f"Profile {PROFILE_ID} is not enabled; stopping runner.")
+        sys.exit(0)
+
+    profile = payload.get("profile")
+    if not profile:
+        print(f"Profile {PROFILE_ID} returned no profile data.")
+        sys.exit(1)
+
+    global CITY, SERVICE_MATCH, NOTE_TEXT
+    CITY = profile.get("city") or CITY
+    SERVICE_MATCH = profile.get("service_match") or SERVICE_MATCH
+    NOTE_TEXT = profile.get("note_text") or NOTE_TEXT
+    PROFILE["first name"] = profile.get("first_name", "")
+    PROFILE["surname"] = profile.get("surname", "")
+    PROFILE["date of birth"] = profile.get("dob", "")
+    PROFILE["phone"] = profile.get("phone", "")
+    PROFILE["e-mail"] = profile.get("email", "")
+    PROFILE["visa application number"] = profile.get("visa_app_no", "")
+
+
+def update_backend_status(status, error_message=None):
+    if not BACKEND_URL or not API_SECRET:
+        return
+
+    body = {
+        "id": PROFILE_ID,
+        "status": status,
+        "active_run_id": ACTIVE_RUN_ID,
+        "error_message": error_message,
+    }
+    try:
+        requests.post(
+            f"{BACKEND_URL}/api/profile/status",
+            headers=backend_headers(),
+            json=body,
+            timeout=30,
+        ).raise_for_status()
+    except requests.RequestException as exc:
+        print(f"Could not update backend status to {status}: {exc}")
 
 
 def notify(msg):
@@ -330,6 +397,8 @@ def load_page(page):
 
 
 def main():
+    load_backend_profile()
+
     if TEST_MODE:
         notify("TEST: the bot can post here.")
 
@@ -371,6 +440,7 @@ def main():
                                         if autofill_flow(page, match):
                                             booked = True
                                             open(f"{OUT}/booked.flag", "w").write("1")
+                                            update_backend_status("BOOKED")
                                         else:
                                             notify("Auto-fill stopped (2Captcha failed). Book manually.")
                                     except Exception as e:

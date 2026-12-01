@@ -1,3 +1,0 @@
-playwright
-requests
-2captcha-python

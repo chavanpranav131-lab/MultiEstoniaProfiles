@@ -1,0 +1,202 @@
+import os
+from typing import Optional
+
+import httpx
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.orm import Session
+
+from database import Base, engine, get_db
+from models import Profile
+from schemas import (
+    ProfileCreateUpdate,
+    ProfileResponse,
+    RunnerProfileResponse,
+    StatusUpdateRequest,
+)
+
+
+load_dotenv()
+
+Base.metadata.create_all(bind=engine)
+
+app = FastAPI(title="Visa Slot Automation Backend")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+API_SECRET = os.getenv("API_SECRET", "")
+GH_PAT = os.getenv("GH_PAT", "")
+GH_OWNER = os.getenv("GH_OWNER", "")
+GH_REPO = os.getenv("GH_REPO", "")
+GH_WORKFLOW_FILE = os.getenv("GH_WORKFLOW_FILE", "check.yml")
+GH_REF = os.getenv("GH_REF", "main")
+
+
+def verify_bearer_token(authorization: Optional[str] = Header(default=None)):
+    if not API_SECRET:
+        raise HTTPException(status_code=500, detail="Server API_SECRET is not configured")
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
+    token = authorization.removeprefix("Bearer ").strip()
+    if token != API_SECRET:
+        raise HTTPException(status_code=403, detail="Invalid API secret")
+
+
+def github_headers() -> dict:
+    if not GH_PAT or not GH_OWNER or not GH_REPO:
+        raise HTTPException(status_code=500, detail="GitHub configuration is incomplete")
+    return {
+        "Authorization": f"Bearer {GH_PAT}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
+@app.post("/api/profiles", response_model=ProfileResponse)
+def upsert_profile(payload: ProfileCreateUpdate, db: Session = Depends(get_db)):
+    profile = db.query(Profile).filter(Profile.id == payload.id).first()
+    if not profile:
+        profile = Profile(id=payload.id, status="STOPPED")
+        db.add(profile)
+
+    profile.first_name = payload.first_name
+    profile.surname = payload.surname
+    profile.dob = payload.dob
+    profile.phone = payload.phone
+    profile.email = payload.email
+    profile.visa_app_no = payload.visa_app_no
+    profile.city = payload.city
+    profile.service_match = payload.service_match
+    profile.note_text = payload.note_text[:250]
+
+    db.commit()
+    db.refresh(profile)
+    return profile
+
+
+@app.get("/api/profile", response_model=RunnerProfileResponse)
+def get_runner_profile(
+    id: str = Query(..., description="Applicant profile ID"),
+    _: None = Depends(verify_bearer_token),
+    db: Session = Depends(get_db),
+):
+    profile = db.query(Profile).filter(Profile.id == id).first()
+    if not profile:
+        return RunnerProfileResponse(enabled=False, profile=None)
+
+    enabled = profile.status == "RUNNING"
+    return RunnerProfileResponse(
+        enabled=enabled,
+        profile=ProfileResponse.model_validate(profile),
+    )
+
+
+@app.post("/api/profile/status", response_model=ProfileResponse)
+def update_profile_status(
+    payload: StatusUpdateRequest,
+    _: None = Depends(verify_bearer_token),
+    db: Session = Depends(get_db),
+):
+    profile = db.query(Profile).filter(Profile.id == payload.id).first()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Profile not found")
+
+    profile.status = payload.status
+    if payload.active_run_id is not None:
+        profile.active_run_id = payload.active_run_id
+    if payload.status in ("BOOKED", "STOPPED"):
+        profile.active_run_id = None
+
+    db.commit()
+    db.refresh(profile)
+    return profile
+
+
+@app.post("/api/start/{profile_id}")
+async def start_profile_monitor(profile_id: str, db: Session = Depends(get_db)):
+    profile = db.query(Profile).filter(Profile.id == profile_id).first()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Profile not found")
+
+    dispatch_url = (
+        f"https://api.github.com/repos/{GH_OWNER}/{GH_REPO}"
+        f"/actions/workflows/{GH_WORKFLOW_FILE}/dispatches"
+    )
+    runs_url = (
+        f"https://api.github.com/repos/{GH_OWNER}/{GH_REPO}"
+        f"/actions/workflows/{GH_WORKFLOW_FILE}/runs"
+    )
+    headers = github_headers()
+
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.post(
+            dispatch_url,
+            headers=headers,
+            json={"ref": GH_REF, "inputs": {"profile_id": profile_id}},
+        )
+        if resp.status_code not in (200, 201, 204):
+            raise HTTPException(
+                status_code=502,
+                detail=f"GitHub workflow dispatch failed ({resp.status_code}): {resp.text}",
+            )
+
+        run_id: Optional[str] = None
+        runs_resp = await client.get(
+            runs_url,
+            headers=headers,
+            params={"event": "workflow_dispatch", "branch": GH_REF, "per_page": 1},
+        )
+        if runs_resp.status_code == 200:
+            runs = runs_resp.json().get("workflow_runs", [])
+            if runs:
+                run_id = str(runs[0]["id"])
+
+    profile.status = "RUNNING"
+    if run_id:
+        profile.active_run_id = run_id
+    db.commit()
+    db.refresh(profile)
+
+    return {
+        "message": "Workflow dispatched",
+        "profile_id": profile.id,
+        "status": profile.status,
+        "active_run_id": profile.active_run_id,
+    }
+
+
+@app.post("/api/stop/{profile_id}")
+async def stop_profile_monitor(profile_id: str, db: Session = Depends(get_db)):
+    profile = db.query(Profile).filter(Profile.id == profile_id).first()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Profile not found")
+
+    run_id_to_cancel = profile.active_run_id
+    profile.status = "STOPPED"
+    profile.active_run_id = None
+    db.commit()
+    db.refresh(profile)
+
+    cancel_result = None
+    if run_id_to_cancel:
+        cancel_url = (
+            f"https://api.github.com/repos/{GH_OWNER}/{GH_REPO}"
+            f"/actions/runs/{run_id_to_cancel}/cancel"
+        )
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(cancel_url, headers=github_headers())
+            cancel_result = {"run_id": run_id_to_cancel, "status_code": resp.status_code}
+
+    return {
+        "message": "Profile stopped",
+        "profile_id": profile.id,
+        "status": profile.status,
+        "cancel_result": cancel_result,
+    }
