@@ -1,10 +1,13 @@
+import asyncio
 import os
+from pathlib import Path
 from typing import Optional
 
 import httpx
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
 from database import Base, engine, get_db
@@ -30,6 +33,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+STATIC_DIR = Path(__file__).parent / "static"
 
 API_SECRET = os.getenv("API_SECRET", "")
 GH_PAT = os.getenv("GH_PAT", "")
@@ -81,6 +85,27 @@ def upsert_profile(payload: ProfileCreateUpdate, db: Session = Depends(get_db)):
     return profile
 
 
+@app.get("/api/profiles", response_model=list[ProfileResponse])
+def list_profiles(db: Session = Depends(get_db)):
+    return db.query(Profile).order_by(Profile.id).all()
+
+
+@app.delete("/api/profiles/{profile_id}")
+def delete_profile(profile_id: str, db: Session = Depends(get_db)):
+    profile = db.query(Profile).filter(Profile.id == profile_id).first()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Profile not found")
+    if profile.status == "RUNNING" or profile.active_run_id is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Stop the profile before deleting it",
+        )
+
+    db.delete(profile)
+    db.commit()
+    return {"message": "Profile deleted", "profile_id": profile_id}
+
+
 @app.get("/api/profile", response_model=RunnerProfileResponse)
 def get_runner_profile(
     id: str = Query(..., description="Applicant profile ID"),
@@ -108,6 +133,9 @@ def update_profile_status(
     if not profile:
         raise HTTPException(status_code=404, detail="Profile not found")
 
+    if payload.status == "RUNNING" and profile.status != "RUNNING":
+        raise HTTPException(status_code=409, detail="Profile is no longer RUNNING")
+
     profile.status = payload.status
     if payload.active_run_id is not None:
         profile.active_run_id = payload.active_run_id
@@ -124,6 +152,10 @@ async def start_profile_monitor(profile_id: str, db: Session = Depends(get_db)):
     profile = db.query(Profile).filter(Profile.id == profile_id).first()
     if not profile:
         raise HTTPException(status_code=404, detail="Profile not found")
+    if profile.status == "RUNNING" or profile.active_run_id is not None:
+        raise HTTPException(status_code=409, detail="Stop the existing run before starting again")
+    if profile.status == "BOOKED":
+        raise HTTPException(status_code=409, detail="A BOOKED profile cannot be started")
 
     dispatch_url = (
         f"https://api.github.com/repos/{GH_OWNER}/{GH_REPO}"
@@ -134,32 +166,68 @@ async def start_profile_monitor(profile_id: str, db: Session = Depends(get_db)):
         f"/actions/workflows/{GH_WORKFLOW_FILE}/runs"
     )
     headers = github_headers()
-
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        resp = await client.post(
-            dispatch_url,
-            headers=headers,
-            json={"ref": GH_REF, "inputs": {"profile_id": profile_id}},
-        )
-        if resp.status_code not in (200, 201, 204):
-            raise HTTPException(
-                status_code=502,
-                detail=f"GitHub workflow dispatch failed ({resp.status_code}): {resp.text}",
-            )
-
-        run_id: Optional[str] = None
-        runs_resp = await client.get(
-            runs_url,
-            headers=headers,
-            params={"event": "workflow_dispatch", "branch": GH_REF, "per_page": 1},
-        )
-        if runs_resp.status_code == 200:
-            runs = runs_resp.json().get("workflow_runs", [])
-            if runs:
-                run_id = str(runs[0]["id"])
-
+    previous_status = profile.status
+    previous_run_id = profile.active_run_id
     profile.status = "RUNNING"
-    if run_id:
+    profile.active_run_id = None
+    db.commit()
+
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            previous_ids = set()
+            previous_runs = await client.get(
+                runs_url,
+                headers=headers,
+                params={"event": "workflow_dispatch", "branch": GH_REF, "per_page": 100},
+            )
+            if previous_runs.status_code == 200:
+                previous_ids = {
+                    str(run["id"])
+                    for run in previous_runs.json().get("workflow_runs", [])
+                    if "id" in run
+                }
+
+            resp = await client.post(
+                dispatch_url,
+                headers=headers,
+                json={"ref": GH_REF, "inputs": {"profile_id": profile_id}},
+            )
+            if resp.status_code not in (200, 201, 204):
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"GitHub workflow dispatch failed ({resp.status_code}): {resp.text}",
+                )
+
+            run_id: Optional[str] = None
+            for _ in range(10):
+                runs_resp = await client.get(
+                    runs_url,
+                    headers=headers,
+                    params={"event": "workflow_dispatch", "branch": GH_REF, "per_page": 100},
+                )
+                if runs_resp.status_code == 200:
+                    matching_run = next(
+                        (
+                            run for run in runs_resp.json().get("workflow_runs", [])
+                            if run.get("display_title") == f"Profile {profile_id}"
+                            and str(run.get("id")) not in previous_ids
+                        ),
+                        None,
+                    )
+                    if matching_run:
+                        run_id = str(matching_run["id"])
+                        break
+                await asyncio.sleep(1)
+    except Exception:
+        db.refresh(profile)
+        if profile.status == "RUNNING":
+            profile.status = previous_status
+            profile.active_run_id = previous_run_id
+            db.commit()
+        raise
+
+    db.refresh(profile)
+    if profile.status == "RUNNING" and run_id:
         profile.active_run_id = run_id
     db.commit()
     db.refresh(profile)
@@ -192,6 +260,11 @@ async def stop_profile_monitor(profile_id: str, db: Session = Depends(get_db)):
         )
         async with httpx.AsyncClient(timeout=20.0) as client:
             resp = await client.post(cancel_url, headers=github_headers())
+            if resp.status_code not in (202, 409):
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"GitHub run cancellation failed ({resp.status_code}): {resp.text}",
+                )
             cancel_result = {"run_id": run_id_to_cancel, "status_code": resp.status_code}
 
     return {
@@ -200,3 +273,6 @@ async def stop_profile_monitor(profile_id: str, db: Session = Depends(get_db)):
         "status": profile.status,
         "cancel_result": cancel_result,
     }
+
+
+app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="dashboard")

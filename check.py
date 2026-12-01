@@ -13,14 +13,14 @@ AUTOFILL = os.environ.get("AUTOFILL", "0") == "1"
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
 CITY = os.environ.get("CITY", "New Delhi")
 SERVICE_MATCH = os.environ.get("SERVICE_MATCH", "Long-stay")
-NOTE_TEXT = os.environ.get("NOTE_TEXT", "Estonia D Visa - Employment with JTK POWER FINMEC ESTONIA AS (Reg. Code: 10102919) through HANSA WORKER OÜ.")  # <-- Update your New Delhi note here
+NOTE_TEXT = os.environ.get("NOTE_TEXT", "Long-stay visa (D-visa) application")
 LOOP_SECONDS = int(os.environ.get("LOOP_SECONDS", "0"))
 INTERVAL = float(os.environ.get("INTERVAL_SECONDS", "1"))
 REALERT = int(os.environ.get("REALERT_SECONDS", "900"))
 URL = "https://broneering.mfa.ee/en/"
-BACKEND_URL = os.environ.get("BACKEND_URL", "").rstrip("/")
-API_SECRET = os.environ.get("API_SECRET", "")
-PROFILE_ID = os.environ.get("PROFILE_ID", "applicant_1")
+BACKEND_URL = os.environ["BACKEND_URL"].rstrip("/")
+API_SECRET = os.environ["API_SECRET"]
+PROFILE_ID = os.environ["PROFILE_ID"]
 ACTIVE_RUN_ID = os.environ.get("GITHUB_RUN_ID")
 API = f"https://api.telegram.org/bot{TOKEN}"
 OUT = "debug"
@@ -28,16 +28,13 @@ os.makedirs(OUT, exist_ok=True)
 
 solver = TwoCaptcha(TWOCAPTCHA_API_KEY)
 
-PROFILE = {
-    "first name": os.environ.get("FIRST_NAME", ""),
-    "surname": os.environ.get("SURNAME", ""),
-    "date of birth": os.environ.get("DOB", ""),
-    "phone": os.environ.get("PHONE", ""),
-    "e-mail": os.environ.get("EMAIL", ""),
-    "visa application number": os.environ.get("VISA_APP_NO", ""),
-}
-
+PROFILE = {}
+LAST_PROFILE_CHECK = 0.0
 telegram_failed = False
+
+
+class MonitoringStopped(Exception):
+    pass
 
 
 def backend_headers():
@@ -45,30 +42,18 @@ def backend_headers():
 
 
 def load_backend_profile():
-    if not BACKEND_URL or not API_SECRET:
-        return
-
-    try:
-        response = requests.get(
-            f"{BACKEND_URL}/api/profile",
-            headers=backend_headers(),
-            params={"id": PROFILE_ID},
-            timeout=30,
-        )
-        response.raise_for_status()
-        payload = response.json()
-    except requests.RequestException as exc:
-        print(f"Could not load backend profile: {exc}")
-        return
-
-    if not payload.get("enabled"):
-        print(f"Profile {PROFILE_ID} is not enabled; stopping runner.")
-        sys.exit(0)
+    response = requests.get(
+        f"{BACKEND_URL}/api/profile",
+        headers=backend_headers(),
+        params={"id": PROFILE_ID},
+        timeout=30,
+    )
+    response.raise_for_status()
+    payload = response.json()
 
     profile = payload.get("profile")
-    if not profile:
-        print(f"Profile {PROFILE_ID} returned no profile data.")
-        sys.exit(1)
+    if not payload.get("enabled") or not profile or profile.get("status") != "RUNNING":
+        return False
 
     global CITY, SERVICE_MATCH, NOTE_TEXT
     CITY = profile.get("city") or CITY
@@ -80,12 +65,20 @@ def load_backend_profile():
     PROFILE["phone"] = profile.get("phone", "")
     PROFILE["e-mail"] = profile.get("email", "")
     PROFILE["visa application number"] = profile.get("visa_app_no", "")
+    return True
+
+
+def ensure_profile_running():
+    global LAST_PROFILE_CHECK
+    if time.monotonic() - LAST_PROFILE_CHECK < 60:
+        return
+    if not load_backend_profile():
+        raise MonitoringStopped(f"Profile {PROFILE_ID} is no longer RUNNING.")
+    LAST_PROFILE_CHECK = time.monotonic()
+    update_backend_status("RUNNING")
 
 
 def update_backend_status(status, error_message=None):
-    if not BACKEND_URL or not API_SECRET:
-        return
-
     body = {
         "id": PROFILE_ID,
         "status": status,
@@ -93,12 +86,17 @@ def update_backend_status(status, error_message=None):
         "error_message": error_message,
     }
     try:
-        requests.post(
+        response = requests.post(
             f"{BACKEND_URL}/api/profile/status",
             headers=backend_headers(),
             json=body,
             timeout=30,
-        ).raise_for_status()
+        )
+        response.raise_for_status()
+    except requests.HTTPError as exc:
+        if status == "RUNNING" and exc.response is not None and exc.response.status_code == 409:
+            raise MonitoringStopped(f"Profile {PROFILE_ID} is no longer RUNNING.") from exc
+        print(f"Could not update backend status to {status}: {exc}")
     except requests.RequestException as exc:
         print(f"Could not update backend status to {status}: {exc}")
 
@@ -122,15 +120,6 @@ def send_photo(data: bytes, caption: str):
             requests.post(f"{API}/sendPhoto", data={"chat_id": cid, "caption": caption[:1000]}, files={"photo": ("img.png", data)}, timeout=60)
         except Exception as e:
             print("sendPhoto error:", e)
-
-
-def snap(page, name):
-    try:
-        page.screenshot(path=f"{OUT}/{name}.png", full_page=True)
-        with open(f"{OUT}/{name}.html", "w", encoding="utf-8") as f:
-            f.write(page.content())
-    except Exception as e:
-        print("snap failed:", e)
 
 
 def get_services(page, city):
@@ -266,19 +255,21 @@ def pick_first_slot(page):
 
 
 def autofill_flow(page, service_label):
+    ensure_profile_running()
     page.locator("#broneering_toiming").select_option(label=service_label)
 
     # Page 1 -> 2Captcha -> Screenshot -> Next -> Verify Page 2 advance (up to 3 tries)
     success = False
     for attempt in range(1, 4):
+        ensure_profile_running()
         print(f"Page 1 CAPTCHA attempt {attempt}/3")
         captcha_id = solve_captcha_with_2captcha(page, f"page1_attempt_{attempt}")
         if not captcha_id:
             continue
 
-        snap(page, f"page1_filled_attempt_{attempt}")
         send_photo(page.screenshot(full_page=True), f"Page 1 filled by script (attempt {attempt}/3)")
 
+        ensure_profile_running()
         click_next(page, "next page")
         page.wait_for_timeout(2000)
 
@@ -297,12 +288,10 @@ def autofill_flow(page, service_label):
                 solver.report(captcha_id, False)
             except Exception:
                 pass
-            snap(page, f"page1_failed_attempt_{attempt}")
-            try:
-                with open(f"{OUT}/page1_failed_attempt_{attempt}.png", "rb") as f:
-                    send_photo(f.read(), f"Page 1 CAPTCHA rejected / page did not advance (attempt {attempt}/3). Retrying.")
-            except Exception:
-                pass
+            send_photo(
+                page.screenshot(full_page=True),
+                f"Page 1 CAPTCHA rejected / page did not advance (attempt {attempt}/3). Retrying.",
+            )
 
     if not success:
         notify("Auto-fill failed: Page 1 CAPTCHA rejected after 3 attempts.")
@@ -311,28 +300,26 @@ def autofill_flow(page, service_label):
     # Page 2 -> Personal details -> Screenshot
     try:
         for key, val in PROFILE.items():
+            ensure_profile_running()
             if not val:
                 raise RuntimeError(f"missing env value for '{key}'")
             fill_field(page, key, val)
-        snap(page, "page2_filled")
         send_photo(page.screenshot(full_page=True), "Page 2 filled by script (2Captcha)")
+        ensure_profile_running()
         click_next(page, "next page")
+    except (MonitoringStopped, requests.RequestException):
+        raise
     except Exception as e:
-        snap(page, "page2_error")
-        try:
-            with open(f"{OUT}/page2_error.png", "rb") as f:
-                send_photo(f.read(), f"Page 2 Error: {e}")
-        except Exception:
-            pass
+        send_photo(page.screenshot(full_page=True), f"Page 2 Error: {e}")
         raise e
 
     # Page 3 -> Date, time, note -> Screenshot -> Final CAPTCHA -> Book
+    ensure_profile_running()
     pick_first_slot(page)
     note = page.get_by_label(re.compile("specifying information", re.I))
     if note.count() == 0:
         note = page.locator("textarea")
     note.first.fill(NOTE_TEXT[:250])
-    snap(page, "page3_filled")
     send_photo(page.screenshot(full_page=True), "Page 3 filled: date, time and note chosen")
 
     if DRY_RUN:
@@ -342,14 +329,15 @@ def autofill_flow(page, service_label):
     # Final CAPTCHA loop (up to 3 tries)
     success_final = False
     for attempt in range(1, 4):
+        ensure_profile_running()
         print(f"Final CAPTCHA attempt {attempt}/3")
         captcha_id = solve_captcha_with_2captcha(page, f"final_attempt_{attempt}")
         if not captcha_id:
             continue
 
-        snap(page, f"before_submit_attempt_{attempt}")
         send_photo(page.screenshot(full_page=True), f"Page 3 ready to submit with final CAPTCHA (attempt {attempt}/3)")
 
+        ensure_profile_running()
         click_next(page, "book the appointment")
         page.wait_for_timeout(2000)
 
@@ -366,18 +354,15 @@ def autofill_flow(page, service_label):
                 solver.report(captcha_id, False)
             except Exception:
                 pass
-            snap(page, f"final_failed_attempt_{attempt}")
-            try:
-                with open(f"{OUT}/final_failed_attempt_{attempt}.png", "rb") as f:
-                    send_photo(f.read(), f"Final CAPTCHA rejected / submission failed (attempt {attempt}/3). Retrying.")
-            except Exception:
-                pass
+            send_photo(
+                page.screenshot(full_page=True),
+                f"Final CAPTCHA rejected / submission failed (attempt {attempt}/3). Retrying.",
+            )
 
     if not success_final:
         notify("Auto-fill failed: Final booking CAPTCHA rejected after 3 attempts.")
         return False
 
-    snap(page, "result")
     send_photo(page.screenshot(full_page=True), "CONFIRMED: Final booking confirmation page")
     body = page.inner_text("body")[:600].replace("\n", " ")
     notify(f"Booking submitted automatically via 2Captcha! Page says: {body}")
@@ -387,9 +372,12 @@ def autofill_flow(page, service_label):
 def load_page(page):
     for attempt in range(3):
         try:
+            ensure_profile_running()
             page.goto(URL, wait_until="domcontentloaded", timeout=40000)
             page.wait_for_selector("#broneering_esindus", timeout=30000)
             return True
+        except (MonitoringStopped, requests.RequestException):
+            raise
         except Exception as e:
             print(f"Load attempt {attempt + 1} failed:", e)
             page.wait_for_timeout(3000)
@@ -397,7 +385,25 @@ def load_page(page):
 
 
 def main():
-    load_backend_profile()
+    global LAST_PROFILE_CHECK
+    try:
+        profile_running = load_backend_profile()
+    except requests.RequestException:
+        with open(f"{OUT}/stopped.flag", "w", encoding="utf-8") as flag:
+            flag.write("backend unavailable")
+        raise
+    if not profile_running:
+        print(f"Profile {PROFILE_ID} is not RUNNING; stopping runner.")
+        with open(f"{OUT}/stopped.flag", "w", encoding="utf-8") as flag:
+            flag.write("profile stopped")
+        return
+    LAST_PROFILE_CHECK = time.monotonic()
+    try:
+        update_backend_status("RUNNING")
+    except MonitoringStopped:
+        with open(f"{OUT}/stopped.flag", "w", encoding="utf-8") as flag:
+            flag.write("profile stopped")
+        return
 
     if TEST_MODE:
         notify("TEST: the bot can post here.")
@@ -412,10 +418,10 @@ def main():
         while True:
             t0 = time.time()
             try:
+                ensure_profile_running()
                 if not load_page(page):
                     load_fails += 1
                     print("site did not load, fail count", load_fails)
-                    snap(page, "load_failed")
                 else:
                     load_fails = 0
                     services = get_services(page, CITY)
@@ -439,25 +445,35 @@ def main():
                                     try:
                                         if autofill_flow(page, match):
                                             booked = True
-                                            open(f"{OUT}/booked.flag", "w").write("1")
-                                            update_backend_status("BOOKED")
+                                            if not DRY_RUN:
+                                                with open(f"{OUT}/booked.flag", "w", encoding="utf-8") as flag:
+                                                    flag.write("1")
+                                                update_backend_status("BOOKED")
                                         else:
                                             notify("Auto-fill stopped (2Captcha failed). Book manually.")
+                                    except MonitoringStopped:
+                                        raise
+                                    except requests.RequestException:
+                                        raise
                                     except Exception as e:
-                                        snap(page, "autofill_error")
-                                        try:
-                                            with open(f"{OUT}/autofill_error.png", "rb") as f:
-                                                send_photo(f.read(), f"Auto-fill error: {e}")
-                                        except Exception:
-                                            pass
+                                        send_photo(page.screenshot(full_page=True), f"Auto-fill error: {e}")
                                         notify(f"Auto-fill error: {e}\nBook manually: {URL}")
                     else:
                         last_key = None
                         if DRY_RUN:
                             notify(f"REHEARSAL: no services open for {CITY} right now.")
+            except MonitoringStopped as e:
+                print(e)
+                with open(f"{OUT}/stopped.flag", "w", encoding="utf-8") as flag:
+                    flag.write("profile stopped")
+                break
+            except requests.RequestException as e:
+                print(f"Backend API request failed: {e}")
+                with open(f"{OUT}/stopped.flag", "w", encoding="utf-8") as flag:
+                    flag.write("backend unavailable")
+                sys.exit(1)
             except Exception as e:
                 print("Check error:", e)
-                snap(page, "check_error")
 
             if booked or TEST_MODE or LOOP_SECONDS <= 0:
                 break

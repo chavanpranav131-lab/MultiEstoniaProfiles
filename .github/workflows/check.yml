@@ -1,26 +1,20 @@
 name: check-slots
+run-name: Profile ${{ inputs.profile_id }}
 
 on:
-  schedule:
-    - cron: "*/5 * * * *"
-
   workflow_dispatch:
     inputs:
       profile_id:
-        description: "Applicant profile ID"
-        default: "applicant_1"
+        description: "Applicant profile ID from the dashboard"
+        required: true
       test:
         description: "Send test message only (1 = yes)"
         default: "0"
       rehearsal:
         description: "Rehearsal: fill everything, stop before final CAPTCHA, no booking (1 = yes)"
         default: "0"
-      city:
-        description: "City to check (use Abu Dhabi for rehearsal)"
-        default: "New Delhi"
-
 concurrency:
-  group: check-slots
+  group: check-slots-${{ github.event.inputs.profile_id }}
   cancel-in-progress: false
 
 permissions:
@@ -29,7 +23,6 @@ permissions:
 
 jobs:
   check:
-    if: github.event_name == 'workflow_dispatch' || vars.MONITOR_ENABLED == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     steps:
@@ -39,8 +32,9 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
+          cache-dependency-path: runner-requirements.txt
 
-      - run: pip install -r requirements.txt
+      - run: pip install -r runner-requirements.txt
       - run: playwright install --with-deps chromium
 
       - name: Monitor loop
@@ -51,34 +45,19 @@ jobs:
           TWOCAPTCHA_API_KEY: ${{ secrets.TWOCAPTCHA_API_KEY }}
           BACKEND_URL: ${{ secrets.BACKEND_URL }}
           API_SECRET: ${{ secrets.API_SECRET }}
-          PROFILE_ID: ${{ github.event.inputs.profile_id || 'applicant_1' }}
+          PROFILE_ID: ${{ github.event.inputs.profile_id }}
           TEST_MODE: ${{ github.event.inputs.test }}
           DRY_RUN: ${{ github.event.inputs.rehearsal }}
-          CITY: ${{ github.event.inputs.city || 'New Delhi' }}
-          SERVICE_MATCH: "Long-stay"
           AUTOFILL: ${{ github.event.inputs.rehearsal == '1' && '1' || secrets.AUTOFILL }}
           LOOP_SECONDS: ${{ github.event.inputs.rehearsal == '1' && '0' || '19800' }}
           INTERVAL_SECONDS: "1"
           REALERT_SECONDS: "900"
-          FIRST_NAME: ${{ secrets.FIRST_NAME }}
-          SURNAME: ${{ secrets.SURNAME }}
-          DOB: ${{ secrets.DOB }}
-          PHONE: ${{ secrets.PHONE }}
-          EMAIL: ${{ secrets.EMAIL }}
-          VISA_APP_NO: ${{ secrets.VISA_APP_NO }}
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: debug
-          path: debug/
-          if-no-files-found: ignore
-          retention-days: 3
 
       - name: Start next run (self-chain)
-        if: (success() || failure()) && vars.MONITOR_ENABLED == 'true' && github.event.inputs.test != '1' && github.event.inputs.rehearsal != '1' && hashFiles('debug/booked.flag') == ''
+        if: (success() || failure()) && github.event.inputs.test != '1' && github.event.inputs.rehearsal != '1' && hashFiles('debug/booked.flag') == '' && hashFiles('debug/stopped.flag') == ''
         env:
           GH_TOKEN: ${{ github.token }}
+          PROFILE_ID: ${{ github.event.inputs.profile_id }}
         run: |
           sleep 20
-          gh workflow run check.yml --repo "${{ github.repository }}" --ref "${{ github.ref_name }}"
+          gh workflow run check.yml --repo "${{ github.repository }}" --ref "${{ github.ref_name }}" -f "profile_id=$PROFILE_ID"

@@ -7,7 +7,7 @@ ProfileStatus = Literal["STOPPED", "RUNNING", "BOOKED", "ERROR"]
 
 
 class ProfileCreateUpdate(BaseModel):
-    id: str = Field(..., min_length=1, max_length=100)
+    id: str = Field(..., min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
     first_name: str = Field(..., min_length=1)
     surname: str = Field(..., min_length=1)
     dob: str = Field(..., min_length=10, max_length=10)
