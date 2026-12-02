@@ -1,5 +1,5 @@
 """
-Estonian MFA booking monitor - v6.1 (Option A: Fast Poll + 2Captcha + Full Page Screenshots)
+Estonian MFA booking monitor - v7.0 (Live Multi-Profile Production)
 """
 import os, re, sys, time, requests
 from twocaptcha import TwoCaptcha
@@ -9,12 +9,11 @@ TOKEN = os.environ["TG_TOKEN"]
 CHAT_IDS = [c.strip() for c in os.environ["TG_CHAT_ID"].split(",") if c.strip()]
 TWOCAPTCHA_API_KEY = os.environ["TWOCAPTCHA_API_KEY"]
 TEST_MODE = os.environ.get("TEST_MODE") == "1"
-AUTOFILL = os.environ.get("AUTOFILL", "0") == "1"
-DRY_RUN = os.environ.get("DRY_RUN") == "1"
+AUTOFILL = os.environ.get("AUTOFILL", "1") == "1"
 CITY = os.environ.get("CITY", "New Delhi")
 SERVICE_MATCH = os.environ.get("SERVICE_MATCH", "Long-stay")
 NOTE_TEXT = os.environ.get("NOTE_TEXT", "Long-stay visa (D-visa) application")
-LOOP_SECONDS = int(os.environ.get("LOOP_SECONDS", "0"))
+LOOP_SECONDS = int(os.environ.get("LOOP_SECONDS", "19800"))
 INTERVAL = float(os.environ.get("INTERVAL_SECONDS", "1"))
 REALERT = int(os.environ.get("REALERT_SECONDS", "900"))
 URL = "https://broneering.mfa.ee/en/"
@@ -221,7 +220,11 @@ def solve_captcha_with_2captcha(page, stage):
         captcha_path = f"{OUT}/captcha_{stage}.png"
         img_el.screenshot(path=captcha_path)
 
-        result = solver.normal(captcha_path, caseSensitive=1)
+        if hasattr(solver, "normal"):
+            result = solver.normal(captcha_path, caseSensitive=1)
+        else:
+            result = solver.solve(file=captcha_path, caseSensitive=1)
+
         captcha_text = result.get("code", "").strip()
         captcha_id = result.get("captchaId")
 
@@ -305,7 +308,6 @@ def autofill_flow(page, service_label):
         click_next(page, "next page")
         page.wait_for_timeout(2000)
 
-        # Verify page advanced to page 2 (checking for inputs)
         is_page2 = page.locator("input[type='text'], input[type='email'], input[type='tel'], input:not([type])").count() >= 3
         if is_page2:
             try:
@@ -345,7 +347,7 @@ def autofill_flow(page, service_label):
         for key, val in PROFILE.items():
             ensure_profile_running()
             if not val:
-                raise RuntimeError(f"missing env value for '{key}'")
+                raise RuntimeError(f"missing profile value for '{key}'")
             fill_field(page, key, val)
         send_photo(
             page.screenshot(full_page=True),
@@ -372,10 +374,6 @@ def autofill_flow(page, service_label):
         "Page 3 filled: date, time and note chosen",
         stage="page3",
     )
-
-    if DRY_RUN:
-        notify("REHEARSAL OK: all steps worked with 2Captcha. Stopped BEFORE final CAPTCHA.")
-        return True
 
     # Final CAPTCHA loop (up to 3 tries)
     success_final = False
@@ -537,10 +535,9 @@ def main():
                                     try:
                                         if autofill_flow(page, match):
                                             booked = True
-                                            if not DRY_RUN:
-                                                with open(f"{OUT}/booked.flag", "w", encoding="utf-8") as flag:
-                                                    flag.write("1")
-                                                update_backend_status("BOOKED")
+                                            with open(f"{OUT}/booked.flag", "w", encoding="utf-8") as flag:
+                                                flag.write("1")
+                                            update_backend_status("BOOKED")
                                         else:
                                             notify("Auto-fill stopped (2Captcha failed). Book manually.")
                                     except MonitoringStopped:
@@ -563,8 +560,6 @@ def main():
                                         notify(f"Auto-fill error: {e}\nBook manually: {URL}")
                     else:
                         last_key = None
-                        if DRY_RUN:
-                            notify(f"REHEARSAL: no services open for {CITY} right now.")
             except MonitoringStopped as e:
                 print(e)
                 with open(f"{OUT}/stopped.flag", "w", encoding="utf-8") as flag:
@@ -584,12 +579,6 @@ def main():
                 break
             time.sleep(max(1.0, INTERVAL - (time.time() - t0)))
 
-        if DRY_RUN:
-            update_backend_status(
-                "STOPPED",
-                event_type="BOT_STOPPED",
-                message="Rehearsal finished without submitting an appointment.",
-            )
         browser.close()
 
     if telegram_failed:

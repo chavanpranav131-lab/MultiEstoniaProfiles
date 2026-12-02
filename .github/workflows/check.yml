@@ -10,9 +10,7 @@ on:
       test:
         description: "Send test message only (1 = yes)"
         default: "0"
-      rehearsal:
-        description: "Rehearsal: fill everything, stop before final CAPTCHA, no booking (1 = yes)"
-        default: "0"
+
 concurrency:
   group: check-slots-${{ github.event.inputs.profile_id }}
   cancel-in-progress: false
@@ -31,10 +29,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
-          cache-dependency-path: runner-requirements.txt
 
-      - run: pip install -r runner-requirements.txt
+      - name: Install Python dependencies
+        run: |
+          pip uninstall -y twocaptcha TwoCaptcha || true
+          pip install --no-cache-dir --force-reinstall -r runner-requirements.txt
+
       - run: playwright install --with-deps chromium
 
       - name: Monitor loop
@@ -47,14 +47,13 @@ jobs:
           API_SECRET: ${{ secrets.API_SECRET }}
           PROFILE_ID: ${{ github.event.inputs.profile_id }}
           TEST_MODE: ${{ github.event.inputs.test }}
-          DRY_RUN: ${{ github.event.inputs.rehearsal }}
-          AUTOFILL: ${{ github.event.inputs.rehearsal == '1' && '1' || secrets.AUTOFILL }}
-          LOOP_SECONDS: ${{ github.event.inputs.rehearsal == '1' && '0' || '19800' }}
+          AUTOFILL: "1"
+          LOOP_SECONDS: "19800"
           INTERVAL_SECONDS: "1"
           REALERT_SECONDS: "900"
 
       - name: Start next run (self-chain)
-        if: (success() || failure()) && github.event.inputs.test != '1' && github.event.inputs.rehearsal != '1' && hashFiles('debug/booked.flag') == '' && hashFiles('debug/stopped.flag') == ''
+        if: (success() || failure()) && github.event.inputs.test != '1' && hashFiles('debug/booked.flag') == '' && hashFiles('debug/stopped.flag') == ''
         env:
           GH_TOKEN: ${{ github.token }}
           PROFILE_ID: ${{ github.event.inputs.profile_id }}
