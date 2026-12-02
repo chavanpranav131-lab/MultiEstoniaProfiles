@@ -9,6 +9,9 @@ const noteCount = document.querySelector("#note-count");
 let profiles = [];
 let editingId = null;
 let confirmHandler;
+let availabilityOffset = 0;
+let availabilityRequestId = 0;
+const AVAILABILITY_PAGE_SIZE = 100;
 
 async function api(path, options = {}) {
   const response = await fetch(path, {
@@ -123,7 +126,32 @@ function renderProfiles() {
     card.querySelector('[data-action="delete"]').addEventListener("click", () => deleteProfile(profile));
     profileList.append(card);
   }
+  syncAvailabilityFilterOptions();
   renderOperations();
+}
+
+function syncAvailabilityFilterOptions() {
+  const profileSelect = document.querySelector("#history-profile");
+  const citySelect = document.querySelector("#history-city");
+  const previousProfile = profileSelect.value;
+  const previousCity = citySelect.value;
+  const profileOptions = profiles.map((profile) => [
+    profile.id,
+    `${profile.first_name} ${profile.surname}`.trim() + ` · ${profile.id}`,
+  ]);
+  const cityOptions = [...new Set(profiles.map((profile) => profile.city))].sort();
+  profileSelect.replaceChildren(new Option("All applicants", ""));
+  for (const [value, label] of profileOptions) profileSelect.add(new Option(label, value));
+  citySelect.replaceChildren(new Option("All cities", ""));
+  for (const city of cityOptions) citySelect.add(new Option(city, city));
+  if (profileOptions.some(([value]) => value === previousProfile)) {
+    profileSelect.value = previousProfile;
+  }
+  if (cityOptions.includes(previousCity)) citySelect.value = previousCity;
+  if (previousProfile && profileSelect.value !== previousProfile ||
+      previousCity && citySelect.value !== previousCity) {
+    refreshAvailabilityHistory();
+  }
 }
 
 function renderOperations() {
@@ -184,99 +212,184 @@ function svgElement(name, attributes = {}) {
   return element;
 }
 
-async function refreshAvailabilityHistory() {
+async function refreshAvailabilityHistory({ append = false } = {}) {
   const days = document.querySelector("#history-days").value;
   const chart = document.querySelector("#availability-chart");
   const empty = document.querySelector("#availability-empty");
+  const recordsBody = document.querySelector("#history-records");
+  const requestId = ++availabilityRequestId;
+  if (!append) availabilityOffset = 0;
+
   try {
-    const result = await api(`/api/availability/history?days=${encodeURIComponent(days)}`);
-    chart.replaceChildren();
-    if (!result.observations.length) {
-      empty.hidden = false;
-      return;
-    }
-    empty.hidden = true;
-    const width = 800;
-    const height = 220;
-    const padding = { top: 16, right: 24, bottom: 30, left: 36 };
-    const innerWidth = width - padding.left - padding.right;
-    const innerHeight = height - padding.top - padding.bottom;
-    const cities = new Map();
-    for (const row of result.observations) {
-      if (!cities.has(row.city)) cities.set(row.city, []);
-      cities.get(row.city).push(row);
-    }
-    const allDays = [...new Set(result.observations.map((row) => row.date))].sort();
-    const maxValue = Math.max(1, ...result.observations.map((row) => row.available_checks));
-    const svg = svgElement("svg", {
-      viewBox: `0 0 ${width} ${height}`,
-      role: "img",
-      "aria-label": `Available appointment observations across ${days} days`,
+    const params = new URLSearchParams({
+      days,
+      limit: String(AVAILABILITY_PAGE_SIZE),
+      offset: String(availabilityOffset),
     });
-    for (let tick = 0; tick <= 4; tick += 1) {
-      const y = padding.top + innerHeight * tick / 4;
-      svg.append(svgElement("line", {
-        x1: padding.left, y1: y, x2: width - padding.right, y2: y, class: "chart-axis",
-      }));
-      const label = svgElement("text", {
-        x: padding.left - 8, y: y + 4, class: "chart-label", "text-anchor": "end",
-      });
-      label.textContent = String(Math.round(maxValue * (4 - tick) / 4));
-      svg.append(label);
+    const profileId = document.querySelector("#history-profile").value;
+    const city = document.querySelector("#history-city").value;
+    const fromDate = document.querySelector("#history-from").value;
+    const toDate = document.querySelector("#history-to").value;
+    if (profileId) params.set("profile_id", profileId);
+    if (city) params.set("city", city);
+    if (fromDate) params.set("from_datetime", new Date(fromDate).toISOString());
+    if (toDate) params.set("to_datetime", new Date(toDate).toISOString());
+    const result = await api(`/api/availability/history?${params}`);
+    if (requestId !== availabilityRequestId) return;
+
+    const records = result.records || [];
+    if (!append) {
+      chart.replaceChildren();
+      recordsBody.replaceChildren();
     }
-    const colors = ["#4059db", "#16835d", "#b64c59", "#8b5fc0"];
-    [...cities.entries()].forEach(([city, rows], cityIndex) => {
-      const points = rows.map((row) => {
-        const x = padding.left + (allDays.length < 2 ? innerWidth / 2 :
-          allDays.indexOf(row.date) / (allDays.length - 1) * innerWidth);
-        const y = padding.top + innerHeight -
-          row.available_checks / maxValue * innerHeight;
-        return { x, y, row };
-      });
-      const line = svgElement("polyline", {
-        points: points.map((point) => `${point.x},${point.y}`).join(" "),
-        class: "chart-line",
-        stroke: colors[cityIndex % colors.length],
-      });
-      svg.append(line);
-      for (const point of points) {
-        const marker = svgElement("circle", {
-          cx: point.x, cy: point.y, r: 4, class: "chart-point",
-          stroke: colors[cityIndex % colors.length],
+    if (!append) {
+      if (result.observations.length) {
+        const width = 800;
+        const height = 220;
+        const padding = { top: 16, right: 24, bottom: 30, left: 36 };
+        const innerWidth = width - padding.left - padding.right;
+        const innerHeight = height - padding.top - padding.bottom;
+        const cities = new Map();
+        for (const row of result.observations) {
+          if (!cities.has(row.city)) cities.set(row.city, []);
+          cities.get(row.city).push(row);
+        }
+        const allDays = [...new Set(result.observations.map((row) => row.date))].sort();
+        const maxValue = Math.max(1, ...result.observations.map((row) => row.available_checks));
+        const svg = svgElement("svg", {
+          viewBox: `0 0 ${width} ${height}`,
+          role: "img",
+          "aria-label": `Available appointment observations across ${days} days`,
         });
-        const title = svgElement("title");
-        title.textContent =
-          `${point.row.date} · ${city}: ${point.row.available_checks} available checks, ${point.row.checks} total checks · ${point.row.services.join(", ") || "No options"}`;
-        marker.append(title);
-        svg.append(marker);
+        for (let tick = 0; tick <= 4; tick += 1) {
+          const y = padding.top + innerHeight * tick / 4;
+          svg.append(svgElement("line", {
+            x1: padding.left, y1: y, x2: width - padding.right, y2: y, class: "chart-axis",
+          }));
+          const label = svgElement("text", {
+            x: padding.left - 8, y: y + 4, class: "chart-label", "text-anchor": "end",
+          });
+          label.textContent = String(Math.round(maxValue * (4 - tick) / 4));
+          svg.append(label);
+        }
+        const colors = ["#4059db", "#16835d", "#b64c59", "#8b5fc0"];
+        [...cities.entries()].forEach(([cityName, rows], cityIndex) => {
+          const points = rows.map((row) => {
+            const x = padding.left + (allDays.length < 2 ? innerWidth / 2 :
+              allDays.indexOf(row.date) / (allDays.length - 1) * innerWidth);
+            const y = padding.top + innerHeight -
+              row.available_checks / maxValue * innerHeight;
+            return { x, y, row };
+          });
+          const line = svgElement("polyline", {
+            points: points.map((point) => `${point.x},${point.y}`).join(" "),
+            class: "chart-line",
+            stroke: colors[cityIndex % colors.length],
+          });
+          svg.append(line);
+          for (const point of points) {
+            const marker = svgElement("circle", {
+              cx: point.x, cy: point.y, r: 4, class: "chart-point",
+              stroke: colors[cityIndex % colors.length],
+            });
+            const title = svgElement("title");
+            title.textContent =
+              `${point.row.date} · ${cityName}: ${point.row.available_checks} available checks, ${point.row.checks} total checks · ${point.row.services.join(", ") || "No options"}`;
+            marker.append(title);
+            svg.append(marker);
+          }
+        });
+        for (const index of [0, Math.floor((allDays.length - 1) / 2), allDays.length - 1]) {
+          const day = allDays[index];
+          if (!day) continue;
+          const label = svgElement("text", {
+            x: padding.left + (allDays.length < 2 ? innerWidth / 2 :
+              index / (allDays.length - 1) * innerWidth),
+            y: height - 7,
+            class: "chart-label",
+            "text-anchor": index === 0 ? "start" : index === allDays.length - 1 ? "end" : "middle",
+          });
+          label.textContent = day;
+          svg.append(label);
+        }
+        const legend = document.createElement("div");
+        legend.className = "chart-legend";
+        [...cities.keys()].forEach((cityName, index) => {
+          const entry = document.createElement("span");
+          const color = document.createElement("i");
+          color.style.background = colors[index % colors.length];
+          entry.append(color, document.createTextNode(cityName));
+          legend.append(entry);
+        });
+        chart.append(svg, legend);
       }
-    });
-    for (const index of [0, Math.floor((allDays.length - 1) / 2), allDays.length - 1]) {
-      const day = allDays[index];
-      if (!day) continue;
-      const label = svgElement("text", {
-        x: padding.left + (allDays.length < 2 ? innerWidth / 2 :
-          index / (allDays.length - 1) * innerWidth),
-        y: height - 7,
-        class: "chart-label",
-        "text-anchor": index === 0 ? "start" : index === allDays.length - 1 ? "end" : "middle",
-      });
-      label.textContent = day;
-      svg.append(label);
     }
-    const legend = document.createElement("div");
-    legend.className = "chart-legend";
-    [...cities.keys()].forEach((city, index) => {
-      const entry = document.createElement("span");
-      const color = document.createElement("i");
-      color.style.background = colors[index % colors.length];
-      entry.append(color, document.createTextNode(city));
-      legend.append(entry);
-    });
-    chart.append(svg, legend);
+
+    for (const record of records) {
+      const row = document.createElement("tr");
+      const timeCell = document.createElement("td");
+      const time = document.createElement("time");
+      time.dateTime = record.observed_at;
+      time.title = `UTC: ${record.observed_at}`;
+      time.textContent = new Date(record.observed_at).toLocaleString(undefined, {
+        dateStyle: "medium",
+        timeStyle: "medium",
+      });
+      timeCell.append(time);
+
+      const applicantCell = document.createElement("td");
+      const applicantLink = document.createElement("a");
+      applicantLink.href = `/profile/${encodeURIComponent(record.profile_id)}`;
+      applicantLink.textContent = record.profile_name;
+      applicantCell.append(applicantLink);
+
+      const cityCell = document.createElement("td");
+      cityCell.textContent = record.city;
+
+      const observationCell = document.createElement("td");
+      const resultLabel = document.createElement("strong");
+      resultLabel.className = record.available ? "history-available" : "history-unavailable";
+      resultLabel.textContent = record.available
+        ? `Available · ${record.available_services.length} service${record.available_services.length === 1 ? "" : "s"}`
+        : "No matching services";
+      observationCell.append(resultLabel);
+      if (record.available_services.length) {
+        const services = document.createElement("span");
+        services.className = "history-services";
+        services.textContent = record.available_services.join(", ");
+        observationCell.append(services);
+      }
+
+      const runCell = document.createElement("td");
+      runCell.className = "history-run-id";
+      runCell.textContent = record.run_id || "—";
+      runCell.title = record.run_id || "";
+      row.append(timeCell, applicantCell, cityCell, observationCell, runCell);
+      recordsBody.append(row);
+    }
+
+    availabilityOffset += records.length;
+    const rangeStart = records.length ? availabilityOffset - records.length + 1 : 0;
+    document.querySelector("#history-count").textContent =
+      result.total_records
+        ? `Showing ${rangeStart}–${availabilityOffset} of ${result.total_records} checks`
+        : "No checks in this range";
+    document.querySelector("#history-timezone").textContent =
+      `Times shown in ${Intl.DateTimeFormat().resolvedOptions().timeZone || "your local timezone"} · hover for UTC`;
+    const loadMore = document.querySelector("#history-load-more");
+    loadMore.hidden = availabilityOffset >= result.total_records;
+    loadMore.disabled = false;
+    empty.hidden = Boolean(result.observations.length || result.total_records);
+    if (!result.observations.length && !result.total_records) {
+      empty.textContent = "No availability checks match these filters.";
+    } else {
+      empty.textContent = "No availability checks have been recorded yet.";
+    }
   } catch (error) {
+    if (requestId !== availabilityRequestId) return;
     empty.hidden = false;
     empty.textContent = `Could not load availability history: ${error.message}`;
+    document.querySelector("#history-load-more").disabled = false;
   }
 }
 
@@ -393,6 +506,29 @@ document.querySelector("#add-profile").addEventListener("click", () => openDialo
 document.querySelector("#empty-add-profile").addEventListener("click", () => openDialog());
 document.querySelector("#refresh").addEventListener("click", refreshProfiles);
 document.querySelector("#history-days").addEventListener("change", refreshAvailabilityHistory);
+document.querySelector("#history-profile").addEventListener("change", refreshAvailabilityHistory);
+document.querySelector("#history-city").addEventListener("change", refreshAvailabilityHistory);
+document.querySelector("#apply-history-filters").addEventListener("click", () => {
+  const fromDate = document.querySelector("#history-from").value;
+  const toDate = document.querySelector("#history-to").value;
+  if (fromDate && toDate && fromDate > toDate) {
+    showToast("The start date must be on or before the end date.", "error");
+    return;
+  }
+  refreshAvailabilityHistory();
+});
+document.querySelector("#clear-history-filters").addEventListener("click", () => {
+  document.querySelector("#history-profile").value = "";
+  document.querySelector("#history-city").value = "";
+  document.querySelector("#history-from").value = "";
+  document.querySelector("#history-to").value = "";
+  refreshAvailabilityHistory();
+});
+document.querySelector("#history-load-more").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  await refreshAvailabilityHistory({ append: true });
+});
 document.querySelector("#close-dialog").addEventListener("click", () => profileDialog.close());
 document.querySelector("#cancel-dialog").addEventListener("click", () => profileDialog.close());
 document.querySelector("#confirm-close").addEventListener("click", () => closeConfirmation(false));

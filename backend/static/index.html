@@ -12,6 +12,12 @@
   </head>
   <body>
     <main class="shell">
+      <nav class="site-nav" aria-label="Dashboard navigation">
+        <a href="#dashboard-overview" aria-current="page">Dashboard</a>
+        <a href="#availability-history">Availability history</a>
+        <a href="#profile-list">Profiles</a>
+        <a href="#operations-board">Live operations</a>
+      </nav>
       <header class="topbar">
         <div>
           <p class="eyebrow">AUTOMATION CONTROL</p>
@@ -52,7 +58,7 @@
         </div>
       </header>
 
-      <section class="summary" aria-label="Profile summary">
+      <section class="summary" id="dashboard-overview" aria-label="Profile summary">
         <div class="summary-card">
           <span class="summary-label">Total profiles</span>
           <strong id="total-count">—</strong>
@@ -70,7 +76,7 @@
         </button>
       </section>
 
-      <section class="operations-panel" aria-labelledby="operations-title">
+      <section class="operations-panel" id="operations-board" aria-labelledby="operations-title">
         <div class="section-heading">
           <div>
             <p class="eyebrow">LIVE OPERATIONS</p>
@@ -81,7 +87,7 @@
         <div id="operations-list" class="operations-list"></div>
       </section>
 
-      <section class="availability-panel" aria-labelledby="availability-title">
+      <section class="availability-panel" id="availability-history" aria-labelledby="availability-title">
         <div class="section-heading">
           <div>
             <p class="eyebrow">AVAILABILITY HISTORY</p>
@@ -96,13 +102,54 @@
           </label>
         </div>
         <div id="availability-chart" class="availability-chart" role="img" aria-label="Availability history chart"></div>
+        <div class="history-filters" aria-label="Filter availability observations">
+          <label>Applicant
+            <select id="history-profile">
+              <option value="">All applicants</option>
+            </select>
+          </label>
+          <label>City
+            <select id="history-city">
+              <option value="">All cities</option>
+            </select>
+          </label>
+          <label>From (local)
+            <input id="history-from" type="datetime-local">
+          </label>
+          <label>To (local)
+            <input id="history-to" type="datetime-local">
+          </label>
+          <button class="button button-secondary" id="apply-history-filters" type="button">Apply filters</button>
+          <button class="text-button" id="clear-history-filters" type="button">Clear</button>
+        </div>
+        <div class="history-table-heading">
+          <span id="history-count">Recent checks</span>
+          <span id="history-timezone"></span>
+        </div>
+        <div class="history-table-wrap">
+          <table class="history-table">
+            <thead>
+              <tr>
+                <th scope="col">Date and time</th>
+                <th scope="col">Applicant</th>
+                <th scope="col">City</th>
+                <th scope="col">Observation</th>
+                <th scope="col">Run ID</th>
+              </tr>
+            </thead>
+            <tbody id="history-records"></tbody>
+          </table>
+        </div>
+        <button class="button button-secondary history-load-more" id="history-load-more" type="button" hidden>
+          Load older checks
+        </button>
         <p id="availability-empty" class="timeline-empty">No availability checks have been recorded yet.</p>
-        <p class="gallery-notice">Availability is recorded about once per minute while a profile is running. History begins after the runner reports checks.</p>
+        <p class="gallery-notice">Availability is recorded about once per minute while a profile is running. Date/time filters narrow the selected 7, 30, or 90-day window; history starts when the runner first reports checks.</p>
       </section>
 
       <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
       <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
-      <section id="profile-list" class="profile-grid" aria-live="polite"></section>
+      <section id="profile-list" class="profile-grid" aria-label="Applicant profiles" aria-live="polite"></section>
       <section id="empty-state" class="empty-state" hidden>
         <div class="empty-icon" aria-hidden="true">◎</div>
         <h2>No profiles yet</h2>

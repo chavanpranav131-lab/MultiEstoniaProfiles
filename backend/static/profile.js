@@ -6,8 +6,10 @@ let profile;
 let latestEventId = 0;
 let confirmHandler;
 let renderedScreenshotIds = "";
+let activeScreenshot;
 let selectedRun;
 let replayTimer;
+let lastRunsFingerprint = "";
 
 async function api(path, options = {}) {
   const response = await fetch(path, {
@@ -141,7 +143,8 @@ function renderReadiness(readiness) {
 }
 
 function formatTime(value) {
-  const date = new Date(value);
+  const timestamp = /(?:Z|[+-]\d{2}:\d{2})$/i.test(value) ? value : `${value}Z`;
+  const date = new Date(timestamp);
   return Number.isNaN(date.getTime()) ? "Time unavailable" : date.toLocaleString();
 }
 
@@ -159,9 +162,11 @@ function renderScreenshots() {
   grid.replaceChildren();
 
   for (const shot of screenshots) {
-    const card = document.createElement("button");
+    const card = document.createElement("article");
     card.className = "screenshot-card";
-    card.type = "button";
+    const preview = document.createElement("button");
+    preview.className = "screenshot-preview-button";
+    preview.type = "button";
     const image = document.createElement("img");
     image.className = "screenshot-thumbnail";
     image.src = shot.image_url;
@@ -180,13 +185,23 @@ function renderScreenshots() {
     createdAt.dateTime = shot.created_at;
     createdAt.textContent = formatTime(shot.created_at);
     content.append(stage, caption, createdAt);
-    card.append(image, content);
-    card.addEventListener("click", () => openScreenshot(shot));
+    preview.append(image, content);
+    preview.addEventListener("click", () => openScreenshot(shot));
+    const actions = document.createElement("div");
+    actions.className = "screenshot-card-actions";
+    const remove = document.createElement("button");
+    remove.className = "button button-danger";
+    remove.type = "button";
+    remove.textContent = "Delete image";
+    remove.addEventListener("click", () => deleteScreenshot(shot));
+    actions.append(remove);
+    card.append(preview, actions);
     grid.append(card);
   }
 }
 
 function openScreenshot(shot) {
+  activeScreenshot = shot;
   document.querySelector("#screenshot-title").textContent = shot.stage.replaceAll("_", " ");
   document.querySelector("#screenshot-caption").textContent = shot.caption || "No caption";
   const createdAt = document.querySelector("#screenshot-created-at");
@@ -201,6 +216,36 @@ function openScreenshot(shot) {
   download.href = shot.image_url;
   download.download = shot.image_url.split("/").pop() || "screenshot.png";
   document.querySelector("#screenshot-dialog").showModal();
+}
+
+async function deleteScreenshot(shot) {
+  const confirmed = await confirmAction({
+    title: "Delete this screenshot?",
+    message: "This permanently removes the selected image from this profile.",
+    checklist: [
+      ["Stage", shot.stage.replaceAll("_", " ")],
+      ["Captured", formatTime(shot.created_at)],
+      ["Caption", shot.caption || "No caption"],
+    ],
+    acceptText: "Delete image",
+    danger: true,
+  });
+  if (!confirmed) return;
+
+  try {
+    await api(
+      `/api/profiles/${encodeURIComponent(profile.id)}/screenshots/${shot.id}`,
+      { method: "DELETE" },
+    );
+    if (activeScreenshot?.id === shot.id) {
+      document.querySelector("#screenshot-dialog").close();
+      activeScreenshot = null;
+    }
+    showToast("Screenshot deleted.");
+    await refreshProfile();
+  } catch (error) {
+    showToast(`Could not delete screenshot: ${error.message}`, "error");
+  }
 }
 
 function addTimelineEvent(event) {
@@ -258,42 +303,127 @@ function setReplayPosition(index) {
   const safeIndex = Math.max(0, Math.min(index, selectedRun.events.length - 1));
   const slider = document.querySelector("#replay-position");
   slider.value = safeIndex;
+  const event = selectedRun.events[safeIndex];
+  const elapsed = Math.max(
+    0,
+    new Date(event.created_at).getTime() - new Date(selectedRun.started_at).getTime(),
+  );
+  const elapsedSeconds = Math.floor(elapsed / 1000);
+  const elapsedTime = [
+    String(Math.floor(elapsedSeconds / 3600)).padStart(2, "0"),
+    String(Math.floor((elapsedSeconds % 3600) / 60)).padStart(2, "0"),
+    String(elapsedSeconds % 60).padStart(2, "0"),
+  ].join(":");
+  document.querySelector("#replay-meta").textContent =
+    `Event ${safeIndex + 1} of ${selectedRun.events.length} · ${elapsedTime} elapsed · ${selectedRun.status}`;
   document.querySelector("#replay-event").textContent =
-    `${formatTime(selectedRun.events[safeIndex].created_at)} · ` +
-    `${selectedRun.events[safeIndex].event_type.replaceAll("_", " ")}: ` +
-    selectedRun.events[safeIndex].message;
+    `${formatTime(event.created_at)} · ${event.event_type.replaceAll("_", " ")}: ${event.message}`;
   document.querySelectorAll("#replay-timeline li").forEach((item, itemIndex) => {
     item.classList.toggle("is-active", itemIndex === safeIndex);
   });
+  updateReplayControlState();
+}
+
+function updateReplayControlState() {
+  const hasEvents = Boolean(selectedRun?.events.length);
+  const position = Number(document.querySelector("#replay-position").value);
+  document.querySelector("#replay-previous").disabled = !hasEvents || position <= 0;
+  document.querySelector("#replay-next").disabled =
+    !hasEvents || position >= selectedRun.events.length - 1;
+  document.querySelector("#replay-play").disabled = !hasEvents || Boolean(replayTimer);
+  document.querySelector("#replay-pause").disabled = !replayTimer;
+  document.querySelector("#replay-export").disabled = !hasEvents;
+}
+
+function stopReplay() {
+  clearInterval(replayTimer);
+  replayTimer = null;
+  updateReplayControlState();
+}
+
+function startReplay() {
+  if (!selectedRun?.events.length || replayTimer) return;
+  let position = Number(document.querySelector("#replay-position").value);
+  if (position >= selectedRun.events.length - 1) {
+    position = 0;
+    setReplayPosition(position);
+  }
+  const speed = Number(document.querySelector("#replay-speed").value);
+  replayTimer = setInterval(() => {
+    position += 1;
+    setReplayPosition(position);
+    if (position >= selectedRun.events.length - 1) stopReplay();
+  }, 1200 / speed);
+  updateReplayControlState();
+}
+
+function exportSelectedRun() {
+  if (!selectedRun?.events.length) return;
+  const fields = [
+    "run_id",
+    "run_status",
+    "run_started_at",
+    "run_finished_at",
+    "event_number",
+    "event_type",
+    "event_time",
+    "message",
+  ];
+  const quoteCsv = (value) => `"${String(value ?? "").replaceAll('"', '""')}"`;
+  const rows = [
+    fields,
+    ...selectedRun.events.map((event, index) => [
+      selectedRun.run_id,
+      selectedRun.status,
+      selectedRun.started_at,
+      selectedRun.finished_at || "",
+      index + 1,
+      event.event_type,
+      event.created_at,
+      event.message,
+    ]),
+  ];
+  const content = `\ufeff${rows.map((row) => row.map(quoteCsv).join(",")).join("\r\n")}`;
+  const objectUrl = URL.createObjectURL(new Blob([content], { type: "text/csv;charset=utf-8" }));
+  const link = document.createElement("a");
+  link.href = objectUrl;
+  link.download = `run-${selectedRun.run_id.replace(/[^A-Za-z0-9_-]/g, "_")}.csv`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 }
 
 function renderSelectedRun() {
   const selector = document.querySelector("#run-selector");
   selectedRun = window.profileRuns?.find((run) => run.run_id === selector.value);
   const slider = document.querySelector("#replay-position");
-  const play = document.querySelector("#replay-play");
-  const pause = document.querySelector("#replay-pause");
   const timelineList = document.querySelector("#replay-timeline");
   timelineList.replaceChildren();
-  clearInterval(replayTimer);
-  replayTimer = null;
+  stopReplay();
   if (!selectedRun || !selectedRun.events.length) {
     slider.disabled = true;
-    play.disabled = true;
-    pause.disabled = true;
+    document.querySelector("#replay-position").value = 0;
+    slider.max = 0;
     document.querySelector("#replay-event").textContent =
       selectedRun ? "No events were recorded for this run." : "Run events will appear here.";
+    document.querySelector("#replay-meta").textContent = "No replay events available.";
+    updateReplayControlState();
     return;
   }
 
   slider.disabled = false;
-  play.disabled = false;
-  pause.disabled = false;
   slider.max = selectedRun.events.length - 1;
-  for (const event of selectedRun.events) {
+  for (const [index, event] of selectedRun.events.entries()) {
     const item = document.createElement("li");
-    item.textContent =
+    const jump = document.createElement("button");
+    jump.className = "replay-event-button";
+    jump.type = "button";
+    jump.textContent =
       `${formatTime(event.created_at)} · ${event.event_type.replaceAll("_", " ")}: ${event.message}`;
+    jump.addEventListener("click", () => {
+      stopReplay();
+      setReplayPosition(index);
+    });
+    item.append(jump);
     timelineList.append(item);
   }
   setReplayPosition(0);
@@ -303,7 +433,15 @@ async function refreshRuns() {
   try {
     const runs = await api(`/api/profiles/${encodeURIComponent(profileId)}/runs`);
     const selector = document.querySelector("#run-selector");
+    const previousPosition = Number(document.querySelector("#replay-position").value);
     const previous = selector.value;
+    const fingerprint = JSON.stringify(runs.map((run) => [
+      run.run_id,
+      run.status,
+      run.events.map((event) => [event.id, event.event_type, event.created_at]),
+    ]));
+    if (fingerprint === lastRunsFingerprint) return;
+    lastRunsFingerprint = fingerprint;
     selector.replaceChildren();
     window.profileRuns = runs;
     if (!runs.length) {
@@ -324,6 +462,9 @@ async function refreshRuns() {
       ? previous
       : runs[0].run_id;
     renderSelectedRun();
+    if (selector.value === previous && selectedRun?.events.length) {
+      setReplayPosition(previousPosition);
+    }
   } catch (error) {
     console.error("Could not load run replay:", error);
   }
@@ -395,26 +536,30 @@ document.querySelector("#confirm-dialog").addEventListener("cancel", () => {
 });
 document.querySelector("#run-selector").addEventListener("change", renderSelectedRun);
 document.querySelector("#replay-position").addEventListener("input", (event) => {
+  stopReplay();
   setReplayPosition(Number(event.target.value));
 });
-document.querySelector("#replay-play").addEventListener("click", () => {
-  if (!selectedRun?.events.length || replayTimer) return;
-  let position = Number(document.querySelector("#replay-position").value);
-  if (position >= selectedRun.events.length - 1) position = -1;
-  replayTimer = setInterval(() => {
-    position += 1;
-    setReplayPosition(position);
-    if (position >= selectedRun.events.length - 1) {
-      clearInterval(replayTimer);
-      replayTimer = null;
-    }
-  }, 1200);
+document.querySelector("#replay-play").addEventListener("click", startReplay);
+document.querySelector("#replay-pause").addEventListener("click", stopReplay);
+document.querySelector("#replay-previous").addEventListener("click", () => {
+  stopReplay();
+  setReplayPosition(Number(document.querySelector("#replay-position").value) - 1);
 });
-document.querySelector("#replay-pause").addEventListener("click", () => {
-  clearInterval(replayTimer);
-  replayTimer = null;
+document.querySelector("#replay-next").addEventListener("click", () => {
+  stopReplay();
+  setReplayPosition(Number(document.querySelector("#replay-position").value) + 1);
+});
+document.querySelector("#replay-speed").addEventListener("change", () => {
+  if (!replayTimer) return;
+  stopReplay();
+  startReplay();
+});
+document.querySelector("#replay-export").addEventListener("click", exportSelectedRun);
+document.querySelector("#delete-screenshot").addEventListener("click", () => {
+  if (activeScreenshot) deleteScreenshot(activeScreenshot);
 });
 document.querySelector("#close-screenshot").addEventListener("click", () => {
+  activeScreenshot = null;
   document.querySelector("#screenshot-dialog").close();
 });
 

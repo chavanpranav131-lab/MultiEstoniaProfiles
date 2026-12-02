@@ -7,11 +7,11 @@ import secrets
 import shutil
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from email.utils import parseaddr
 from pathlib import Path
 from typing import Optional
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 from dotenv import load_dotenv
@@ -241,6 +241,27 @@ def profile_upload_dir(profile_id: str) -> Path:
     return profile_dir
 
 
+def screenshot_file_path(profile_id: str, image_url: str) -> Path:
+    profile_dir = profile_upload_dir(profile_id)
+    expected_prefix = f"/uploads/{quote(profile_id, safe='')}/"
+    image_path = urlsplit(image_url).path
+    if not image_path.startswith(expected_prefix):
+        raise HTTPException(status_code=500, detail="Screenshot path is invalid")
+    filename = unquote(image_path[len(expected_prefix):])
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,180}", filename):
+        raise HTTPException(status_code=500, detail="Screenshot path is invalid")
+    file_path = (profile_dir / filename).resolve()
+    if file_path.parent != profile_dir:
+        raise HTTPException(status_code=500, detail="Screenshot path is invalid")
+    return file_path
+
+
+def utc_datetime(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
 @app.get("/login", include_in_schema=False)
 def login_page():
     return FileResponse(LOGIN_PAGE, headers={"Cache-Control": "no-store"})
@@ -448,6 +469,60 @@ def get_profile_screenshot(
     )
 
 
+@app.delete(
+    "/api/profiles/{profile_id}/screenshots/{screenshot_id}",
+    status_code=204,
+)
+def delete_profile_screenshot(
+    profile_id: str,
+    screenshot_id: int,
+    _: DashboardSession = Depends(require_dashboard),
+    db: Session = Depends(get_db),
+):
+    screenshot = (
+        db.query(ProfileScreenshot)
+        .filter(
+            ProfileScreenshot.id == screenshot_id,
+            ProfileScreenshot.profile_id == profile_id,
+        )
+        .first()
+    )
+    if not screenshot:
+        raise HTTPException(status_code=404, detail="Screenshot not found")
+
+    profile_dir = profile_upload_dir(profile_id)
+    file_path = screenshot_file_path(profile_id, screenshot.image_url)
+
+    staged_path = None
+    if file_path.is_file():
+        staged_path = profile_dir / f".{uuid.uuid4().hex}.deleting"
+        file_path.replace(staged_path)
+    try:
+        db.delete(screenshot)
+        db.commit()
+    except Exception:
+        db.rollback()
+        if staged_path and staged_path.exists():
+            try:
+                staged_path.replace(file_path)
+            except OSError as exc:
+                raise HTTPException(
+                    status_code=500,
+                    detail="Screenshot deletion failed and its image could not be restored",
+                ) from exc
+        raise
+
+    if staged_path:
+        try:
+            staged_path.unlink()
+        except OSError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail="Screenshot record was deleted, but its image file could not be removed",
+            ) from exc
+    return Response(status_code=204)
+
+
 @app.get(
     "/api/profiles/{profile_id}/notifications",
     response_model=list[ProfileNotificationResponse],
@@ -525,16 +600,53 @@ def save_alert_preferences(
 def availability_history(
     days: int = Query(default=30, ge=1, le=90),
     profile_id: Optional[str] = Query(default=None, max_length=100),
+    city: Optional[str] = Query(default=None, max_length=100),
+    from_datetime: Optional[datetime] = Query(default=None),
+    to_datetime: Optional[datetime] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0, le=1_000_000),
     _: DashboardSession = Depends(require_dashboard),
     db: Session = Depends(get_db),
 ):
-    cutoff = datetime.utcnow() - timedelta(days=days)
-    query = db.query(AvailabilityObservation).filter(
-        AvailabilityObservation.observed_at >= cutoff
-    )
+    from_utc = utc_datetime(from_datetime) if from_datetime else None
+    to_utc = utc_datetime(to_datetime) if to_datetime else None
+    if from_utc and to_utc and from_utc > to_utc:
+        raise HTTPException(
+            status_code=422,
+            detail="from_datetime must not be after to_datetime",
+        )
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    query = db.query(AvailabilityObservation).filter(AvailabilityObservation.observed_at >= cutoff)
+    if from_utc:
+        query = query.filter(
+            AvailabilityObservation.observed_at
+            >= max(cutoff, from_utc)
+        )
+    if to_utc:
+        query = query.filter(AvailabilityObservation.observed_at <= to_utc)
     if profile_id:
         query = query.filter(AvailabilityObservation.profile_id == profile_id)
-    observations = query.order_by(AvailabilityObservation.observed_at).limit(10_000).all()
+    if city:
+        query = query.filter(AvailabilityObservation.city == city)
+
+    total_records = query.count()
+    observations = (
+        query.order_by(AvailabilityObservation.observed_at)
+        .limit(10_000)
+        .all()
+    )
+    records = (
+        db.query(AvailabilityObservation, Profile.first_name, Profile.surname)
+        .join(Profile, Profile.id == AvailabilityObservation.profile_id)
+        .filter(AvailabilityObservation.id.in_(
+            query.with_entities(AvailabilityObservation.id)
+        ))
+        .order_by(AvailabilityObservation.observed_at.desc(), AvailabilityObservation.id.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
 
     daily = {}
     for observation in observations:
@@ -557,9 +669,27 @@ def availability_history(
             bucket["services"].update(services)
     return {
         "days": days,
+        "total_records": total_records,
+        "limit": limit,
+        "offset": offset,
         "observations": [
             {**bucket, "services": sorted(bucket["services"])}
             for _, bucket in sorted(daily.items())
+        ],
+        "records": [
+            {
+                "id": observation.id,
+                "profile_id": observation.profile_id,
+                "profile_name": f"{first_name} {surname}".strip(),
+                "run_id": observation.run_id,
+                "city": observation.city,
+                "available": bool(observation.available_services),
+                "available_services": observation.available_services or [],
+                "observed_at": utc_datetime(observation.observed_at)
+                .isoformat()
+                .replace("+00:00", "Z"),
+            }
+            for observation, first_name, surname in records
         ],
     }
 
@@ -598,7 +728,16 @@ def profile_report(
         from reportlab.lib.pagesizes import A4
         from reportlab.lib.styles import getSampleStyleSheet
         from reportlab.lib.units import mm
-        from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+        from reportlab.lib.utils import ImageReader
+        from reportlab.platypus import (
+            Image as ReportImage,
+            KeepTogether,
+            Paragraph,
+            SimpleDocTemplate,
+            Spacer,
+            Table,
+            TableStyle,
+        )
     except ImportError as exc:
         raise HTTPException(status_code=503, detail="PDF report support is not installed") from exc
 
@@ -690,6 +829,53 @@ def profile_report(
         ))
     if not observations:
         story.append(Paragraph("No availability observations have been recorded.", styles["BodyText"]))
+
+    story.extend([
+        Spacer(1, 8 * mm),
+        Paragraph("Bot screenshots", styles["Heading2"]),
+    ])
+    screenshots = profile.screenshots
+    if not screenshots:
+        story.append(Paragraph("No screenshots have been saved for this profile.", styles["BodyText"]))
+    for screenshot in screenshots:
+        file_path = screenshot_file_path(profile.id, screenshot.image_url)
+        heading = Paragraph(
+            escape(screenshot.stage.replace("_", " ").title()),
+            styles["Heading3"],
+        )
+        caption = Paragraph(
+            f"{escape(screenshot.caption or 'No caption')} · "
+            f"{screenshot.created_at.strftime('%Y-%m-%d %H:%M:%S UTC')}",
+            styles["BodyText"],
+        )
+        if not file_path.is_file():
+            story.append(KeepTogether([
+                heading,
+                caption,
+                Paragraph("The image file is unavailable in backend storage.", styles["Italic"]),
+                Spacer(1, 4 * mm),
+            ]))
+            continue
+        try:
+            image_width, image_height = ImageReader(str(file_path)).getSize()
+        except (OSError, ValueError) as exc:
+            raise HTTPException(
+                status_code=500,
+                detail="A stored screenshot could not be read while generating the report",
+            ) from exc
+        scale = min(document.width / image_width, 145 * mm / image_height)
+        image = ReportImage(
+            str(file_path),
+            width=image_width * scale,
+            height=image_height * scale,
+        )
+        story.append(KeepTogether([
+            heading,
+            caption,
+            Spacer(1, 2 * mm),
+            image,
+            Spacer(1, 6 * mm),
+        ]))
 
     document.build(story)
     safe_profile_id = re.sub(r"[^A-Za-z0-9_-]", "_", profile.id)
@@ -818,6 +1004,7 @@ def update_profile_status(
                 run_id=run_id,
                 city=payload.city or profile.city,
                 available_services=payload.available_services,
+                observed_at=datetime.now(timezone.utc),
             )
         )
 

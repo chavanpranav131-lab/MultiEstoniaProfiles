@@ -50,10 +50,16 @@ are sent through Telegram and are not uploaded as GitHub Actions artifacts.
 
 The dashboard links each profile to a detail page with copyable applicant data,
 a booking-readiness checklist, run replay, and a timestamped activity timeline.
-The live operations board refreshes profile state every 10 seconds. Smart alerts
-can be filtered by event type and quiet hours; browser desktop alerts and sound
-are opt-in. Availability checks are recorded roughly once per minute while each
-runner is active and shown as a daily history chart.
+Run replay supports variable playback speed, event stepping, timeline seeking,
+and CSV export. Individual screenshots can be removed from a profile, and
+profile PDF reports include saved screenshots when their files are available.
+Availability history includes timestamped observations with applicant, embassy,
+available services, and run ID; filter by applicant, city, and local date/time
+range, then load older records as needed. The live operations board refreshes
+profile state every 10 seconds. Smart alerts can be filtered by event type and
+quiet hours; browser desktop alerts and sound are opt-in. Availability checks
+are recorded roughly once per minute while each runner is active and shown as a
+daily history chart.
 Runner screenshots are stored under `backend/uploads/<profile_id>/`, with
 metadata in the `profile_screenshots` database table, and displayed on the
 profile detail page. The screenshot upload endpoint uses the runner's

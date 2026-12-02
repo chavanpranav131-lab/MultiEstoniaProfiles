@@ -12,6 +12,14 @@
   </head>
   <body>
     <main class="shell detail-shell">
+      <nav class="site-nav" aria-label="Profile navigation">
+        <a href="/">Dashboard</a>
+        <a href="/#availability-history">Availability history</a>
+        <a href="#applicant-panel" aria-current="page">Applicant</a>
+        <a href="#activity-panel">Activity</a>
+        <a href="#run-replay">Run replay</a>
+        <a href="#screenshots">Screenshots</a>
+      </nav>
       <header class="topbar detail-topbar">
         <div>
           <a class="back-link" href="/">← All profiles</a>
@@ -64,7 +72,7 @@
       <div id="detail-error" class="notice notice-error" role="alert" hidden></div>
 
       <div class="detail-grid">
-        <section class="detail-panel applicant-panel">
+        <section class="detail-panel applicant-panel" id="applicant-panel">
           <div class="section-heading">
             <div>
               <p class="eyebrow">PROFILE</p>
@@ -86,7 +94,7 @@
           <ul id="readiness-checks" class="readiness-checks"></ul>
         </section>
 
-        <section class="detail-panel timeline-panel">
+        <section class="detail-panel timeline-panel" id="activity-panel">
           <div class="section-heading">
             <div>
               <p class="eyebrow">RUN ACTIVITY</p>
@@ -98,7 +106,7 @@
           <p id="timeline-empty" class="timeline-empty" hidden>No activity yet. Events will appear here as the runner reports them.</p>
         </section>
 
-        <section class="detail-panel run-replay-panel">
+        <section class="detail-panel run-replay-panel" id="run-replay">
           <div class="section-heading">
             <div>
               <p class="eyebrow">RUN REPLAY</p>
@@ -106,16 +114,28 @@
             </div>
             <div class="replay-controls">
               <select id="run-selector" aria-label="Select run" disabled><option>No runs recorded</option></select>
+              <button id="replay-previous" class="button button-secondary" type="button" aria-label="Previous event" disabled>‹</button>
               <button id="replay-play" class="button button-secondary" type="button" disabled>Play</button>
               <button id="replay-pause" class="button button-secondary" type="button" disabled>Pause</button>
+              <button id="replay-next" class="button button-secondary" type="button" aria-label="Next event" disabled>›</button>
+              <label class="replay-speed-label" for="replay-speed">Speed
+                <select id="replay-speed" aria-label="Replay speed">
+                  <option value="0.5">0.5×</option>
+                  <option value="1" selected>1×</option>
+                  <option value="2">2×</option>
+                  <option value="4">4×</option>
+                </select>
+              </label>
+              <button id="replay-export" class="button button-secondary" type="button" disabled>Export CSV</button>
             </div>
           </div>
           <input id="replay-position" class="replay-position" type="range" min="0" max="0" value="0" disabled aria-label="Replay event position">
+          <p id="replay-meta" class="replay-meta" aria-live="polite">No run selected.</p>
           <p id="replay-event" class="replay-event">Run events will appear here.</p>
           <ol id="replay-timeline" class="replay-timeline"></ol>
         </section>
 
-        <section class="detail-panel gallery-panel">
+        <section class="detail-panel gallery-panel" id="screenshots">
           <div class="section-heading">
             <div>
               <p class="eyebrow">PRIVATE CAPTURES</p>
@@ -143,6 +163,7 @@
         <p id="screenshot-caption" class="confirm-message"></p>
         <time id="screenshot-created-at" class="screenshot-created-at"></time>
         <footer class="dialog-actions">
+          <button id="delete-screenshot" class="button button-danger" type="button">Delete image</button>
           <a id="screenshot-download" class="button button-secondary" href="#" download>Download image</a>
         </footer>
       </div>
