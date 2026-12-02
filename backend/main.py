@@ -36,7 +36,7 @@ app.add_middleware(
 STATIC_DIR = Path(__file__).parent / "static"
 
 API_SECRET = os.getenv("API_SECRET", "")
-GH_PAT = os.getenv("GH_PAT", "")
+GH_PAT = os.getenv("GH_PAT") or os.getenv("GH_TOKEN", "")
 GH_OWNER = os.getenv("GH_OWNER", "")
 GH_REPO = os.getenv("GH_REPO", "")
 GH_WORKFLOW_FILE = os.getenv("GH_WORKFLOW_FILE", "check.yml")
@@ -54,8 +54,18 @@ def verify_bearer_token(authorization: Optional[str] = Header(default=None)):
 
 
 def github_headers() -> dict:
-    if not GH_PAT or not GH_OWNER or not GH_REPO:
-        raise HTTPException(status_code=500, detail="GitHub configuration is incomplete")
+    missing = []
+    if not GH_PAT:
+        missing.append("GH_PAT (or GH_TOKEN)")
+    if not GH_OWNER:
+        missing.append("GH_OWNER")
+    if not GH_REPO:
+        missing.append("GH_REPO")
+    if missing:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Missing GitHub configuration: {', '.join(missing)}",
+        )
     return {
         "Authorization": f"Bearer {GH_PAT}",
         "Accept": "application/vnd.github+json",

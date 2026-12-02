@@ -32,6 +32,11 @@ with `TG_TOKEN`, `TG_CHAT_ID`, `TWOCAPTCHA_API_KEY`, and `AUTOFILL` as required.
 `BACKEND_URL` cannot be `localhost` for a GitHub-hosted runner. Dispatch a
 workflow from the dashboard to monitor an individual profile.
 
+For a Render deployment, set `GH_PAT` (or `GH_TOKEN`), `GH_OWNER`, and `GH_REPO`
+in the web service's Environment settings. The token must have Actions read/write
+access to that repository. `GH_WORKFLOW_FILE` and `GH_REF` are optional; they
+default to `check.yml` and `main`. Redeploy after changing environment settings.
+
 Runs are serialized per profile and can run concurrently across different
 profiles. Each runner checks the backend at startup and about once per minute;
 stopping a profile also prevents the self-chained run from continuing. Screenshots
