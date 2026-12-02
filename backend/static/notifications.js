@@ -1,5 +1,17 @@
 (() => {
-  const alertTypes = new Set(["SLOT_DETECTED", "BOOKED", "ERROR"]);
+  const alertKeys = {
+    SLOT_DETECTED: "slot_detected",
+    BOOKED: "booked",
+    ERROR: "error",
+  };
+  let alertPreferences = {
+    slot_detected: true,
+    booked: true,
+    error: true,
+    quiet_start: null,
+    quiet_end: null,
+    timezone: "local",
+  };
   const cursorKey = "profileDashboardNotificationCursor";
   const unreadKey = "profileDashboardUnreadNotifications";
   const soundKey = "profileDashboardAlertSound";
@@ -153,6 +165,58 @@
     }
   }
 
+  function currentTimeInZone(timeZone) {
+    try {
+      const parts = new Intl.DateTimeFormat("en-GB", {
+        timeZone: timeZone || undefined,
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      }).formatToParts(new Date());
+      const hour = Number(parts.find((part) => part.type === "hour").value);
+      const minute = Number(parts.find((part) => part.type === "minute").value);
+      return hour * 60 + minute;
+    } catch {
+      const now = new Date();
+      return now.getHours() * 60 + now.getMinutes();
+    }
+  }
+
+  function shouldAlert(event) {
+    const preference = alertKeys[event.event_type];
+    if (!preference || !alertPreferences[preference]) return false;
+    const { quiet_start: start, quiet_end: end } = alertPreferences;
+    if (!start || !end || start === end) return true;
+    const now = currentTimeInZone(alertPreferences.timezone);
+    const startMinutes = Number(start.slice(0, 2)) * 60 + Number(start.slice(3, 5));
+    const endMinutes = Number(end.slice(0, 2)) * 60 + Number(end.slice(3, 5));
+    const quiet = startMinutes < endMinutes
+      ? now >= startMinutes && now < endMinutes
+      : now >= startMinutes || now < endMinutes;
+    return !quiet;
+  }
+
+  function renderAlertPreferences() {
+    document.querySelectorAll("[data-alert-rule]").forEach((input) => {
+      input.checked = Boolean(alertPreferences[input.dataset.alertRule]);
+    });
+    const start = document.querySelector("#quiet-start");
+    const end = document.querySelector("#quiet-end");
+    if (start) start.value = alertPreferences.quiet_start || "";
+    if (end) end.value = alertPreferences.quiet_end || "";
+  }
+
+  async function loadAlertPreferences() {
+    try {
+      const response = await fetch("/api/alerts/preferences");
+      if (!response.ok) throw new Error(`Could not load alert preferences (${response.status})`);
+      alertPreferences = await response.json();
+      renderAlertPreferences();
+    } catch (error) {
+      console.error(error);
+    }
+  }
+
   async function poll() {
     try {
       if (!initialized) {
@@ -169,9 +233,9 @@
       for (const event of events) {
         cursor = Math.max(cursor, event.id);
         recent.push(event);
-        if (alertTypes.has(event.event_type)) {
+        if (alertKeys[event.event_type]) {
           unread.push(event);
-          alertFor(event);
+          if (shouldAlert(event)) alertFor(event);
         }
       }
       recent = recent.slice(-30);
@@ -228,6 +292,39 @@
     });
   });
 
+  document.querySelectorAll(".save-alert-rules").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const preferences = {
+        slot_detected: true,
+        booked: true,
+        error: true,
+        quiet_start: document.querySelector("#quiet-start").value || null,
+        quiet_end: document.querySelector("#quiet-end").value || null,
+        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "local",
+      };
+      document.querySelectorAll("[data-alert-rule]").forEach((input) => {
+        preferences[input.dataset.alertRule] = input.checked;
+      });
+      button.disabled = true;
+      try {
+        const response = await fetch("/api/alerts/preferences", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(preferences),
+        });
+        const payload = await response.json();
+        if (!response.ok) throw new Error(payload.detail || `Save failed (${response.status})`);
+        alertPreferences = payload;
+        renderAlertPreferences();
+        showToast("Smart alert rules saved.");
+      } catch (error) {
+        showToast(`Could not save alert rules: ${error.message}`, "error");
+      } finally {
+        button.disabled = false;
+      }
+    });
+  });
+
   window.addEventListener("storage", (event) => {
     if (event.key === unreadKey) {
       unread = readStored(unreadKey, []);
@@ -252,6 +349,7 @@
   };
 
   renderMenus();
+  loadAlertPreferences();
   poll();
   setInterval(poll, 10000);
 })();

@@ -17,14 +17,17 @@ uvicorn main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
 Replace the example `API_SECRET` with a strong random value before using runner
-endpoints. The SQLite database is created as `backend/visa_bot.db`.
+endpoints. Set `DASHBOARD_USERNAME`, then from `backend/` run
+`python dashboard_auth.py` and paste its output into `DASHBOARD_PASSWORD_HASH`.
+Use a unique password of at least 12 characters. The SQLite database is created
+as `backend/visa_bot.db`.
 
 Open `http://127.0.0.1:8000`. The dashboard supports creating, editing, starting,
-stopping, and deleting profiles. Running profiles must be stopped before deletion.
-Applicant data and workflow controls are not protected by an in-app login; keep
-the dashboard on a trusted private network. Do not expose it directly to the
-public internet. If remote access is needed, place it behind an authenticated
-proxy and restrict network access.
+stopping, and deleting profiles. Sign in with the configured single administrator
+account. Sessions are stored server-side, expire after 12 hours, and use an
+HttpOnly, SameSite=Strict cookie. Production HTTPS is required so the cookie is
+marked Secure. Keep `API_SECRET` separate from the dashboard password hash.
+Running profiles must be stopped before deletion.
 
 The GitHub Actions runner also needs a `BACKEND_URL` it can reach, plus an
 `API_SECRET` matching the backend. Configure these as repository secrets along
@@ -32,26 +35,33 @@ with `TG_TOKEN`, `TG_CHAT_ID`, `TWOCAPTCHA_API_KEY`, and `AUTOFILL` as required.
 `BACKEND_URL` cannot be `localhost` for a GitHub-hosted runner. Dispatch a
 workflow from the dashboard to monitor an individual profile.
 
-For a Render deployment, set `GH_PAT` (or `GH_TOKEN`), `GH_OWNER`, and `GH_REPO`
-in the web service's Environment settings. The token must have Actions read/write
+For a Render deployment, set `DASHBOARD_USERNAME`, `DASHBOARD_PASSWORD_HASH`,
+`API_SECRET`, `GH_PAT` (or `GH_TOKEN`), `GH_OWNER`, and `GH_REPO` in the web
+service's Environment settings. The GitHub token must have Actions read/write
 access to that repository. `GH_WORKFLOW_FILE` and `GH_REF` are optional; they
-default to `check.yml` and `main`. Redeploy after changing environment settings.
+default to `check.yml` and `main`. Set the same `API_SECRET` and a publicly
+reachable HTTPS `BACKEND_URL` in the GitHub Actions repository secrets. Redeploy
+after changing environment settings.
 
 Runs are serialized per profile and can run concurrently across different
 profiles. Each runner checks the backend at startup and about once per minute;
 stopping a profile also prevents the self-chained run from continuing. Screenshots
 are sent through Telegram and are not uploaded as GitHub Actions artifacts.
-The dashboard's **Rehearse** action fills the appointment form and captures
-screenshots, but stops before the final CAPTCHA and never submits a booking.
-The rehearsal marks the profile STOPPED when it finishes.
 
-The dashboard links each profile to a detail page with copyable applicant data
-and a timestamped activity timeline. Activity notifications are stored with the
-profile and removed when that profile is deleted. The dashboard polls for new
-alerts; desktop notifications and sound are opt-in from the notification menu.
+The dashboard links each profile to a detail page with copyable applicant data,
+a booking-readiness checklist, run replay, and a timestamped activity timeline.
+The live operations board refreshes profile state every 10 seconds. Smart alerts
+can be filtered by event type and quiet hours; browser desktop alerts and sound
+are opt-in. Availability checks are recorded roughly once per minute while each
+runner is active and shown as a daily history chart.
 Runner screenshots are stored under `backend/uploads/<profile_id>/`, with
 metadata in the `profile_screenshots` database table, and displayed on the
-profile detail page. Uploads require the runner's `API_SECRET`; the `/uploads`
-image URLs themselves are not authenticated, so keep them behind the same
-trusted private network or authenticated proxy as the dashboard. Add a persistent
-disk mounted at `backend/uploads` when deploying on a host with ephemeral storage.
+profile detail page. The screenshot upload endpoint uses the runner's
+`API_SECRET`; viewing screenshot files also requires a signed-in dashboard
+session. One-click profile reports download a private PDF with applicant,
+run-replay, and recent availability data. Add persistent storage mounted at
+`backend/uploads` when deploying on a host with ephemeral storage.
+
+The login protects dashboard APIs and private screenshots, but a production
+deployment must still use HTTPS, keep credentials private, and restrict access
+to the service. Do not commit `.env` or expose the development server publicly.

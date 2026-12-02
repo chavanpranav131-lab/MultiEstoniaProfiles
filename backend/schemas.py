@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 ProfileStatus = Literal["STOPPED", "RUNNING", "BOOKED", "ERROR"]
@@ -47,8 +47,27 @@ class ProfileScreenshotResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class ReadinessCheck(BaseModel):
+    key: str
+    label: str
+    passed: bool
+    message: str
+
+
+class ReadinessResponse(BaseModel):
+    score: int
+    ready: bool
+    checks: list[ReadinessCheck]
+
+
 class ProfileDetailResponse(ProfileResponse):
     screenshots: list[ProfileScreenshotResponse] = Field(default_factory=list)
+    readiness: ReadinessResponse
+
+
+class DashboardProfileResponse(ProfileResponse):
+    readiness: ReadinessResponse
+    last_activity_at: Optional[datetime] = None
 
 
 class RunnerProfileResponse(BaseModel):
@@ -73,6 +92,60 @@ class StatusUpdateRequest(BaseModel):
         ]
     ] = None
     message: Optional[str] = Field(default=None, max_length=500)
+    availability_checked: bool = False
+    city: Optional[str] = Field(default=None, max_length=100)
+    available_services: list[str] = Field(default_factory=list, max_length=50)
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=100)
+    password: str = Field(..., min_length=1, max_length=200)
+
+
+class AlertPreferenceResponse(BaseModel):
+    slot_detected: bool
+    booked: bool
+    error: bool
+    quiet_start: Optional[str] = None
+    quiet_end: Optional[str] = None
+    timezone: str
+
+    model_config = {"from_attributes": True}
+
+
+class AlertPreferenceUpdate(BaseModel):
+    slot_detected: bool = True
+    booked: bool = True
+    error: bool = True
+    quiet_start: Optional[str] = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    quiet_end: Optional[str] = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    timezone: str = Field(default="local", min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def quiet_hours_are_paired(self):
+        if (self.quiet_start is None) != (self.quiet_end is None):
+            raise ValueError("Both quiet-hours times must be provided together")
+        return self
+
+
+class ProfileRunEventResponse(BaseModel):
+    id: int
+    event_type: str
+    message: str
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class ProfileRunResponse(BaseModel):
+    run_id: str
+    status: str
+    mode: str
+    started_at: datetime
+    finished_at: Optional[datetime] = None
+    events: list[ProfileRunEventResponse] = Field(default_factory=list)
+
+    model_config = {"from_attributes": True}
 
 
 class ProfileNotificationResponse(BaseModel):

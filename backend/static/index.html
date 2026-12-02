@@ -6,6 +6,7 @@
     <meta name="theme-color" content="#f5f7fb">
     <title>Profile Dashboard</title>
     <link rel="stylesheet" href="/dashboard.css">
+    <script src="/auth.js" defer></script>
     <script src="/notifications.js" defer></script>
     <script src="/dashboard.js" defer></script>
   </head>
@@ -20,6 +21,7 @@
         <button class="button button-primary" id="add-profile" type="button">
           <span aria-hidden="true">+</span> Add profile
         </button>
+        <button class="button button-secondary sign-out-button" type="button">Sign out</button>
         <div class="notification-wrap">
           <button class="notification-bell" type="button" aria-label="Notifications" aria-expanded="false">
             <svg aria-hidden="true" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/></svg>
@@ -35,6 +37,17 @@
               <button class="text-button enable-desktop-alerts" type="button">Enable desktop alerts</button>
               <button class="text-button toggle-alert-sound" type="button">Turn sound on</button>
             </div>
+            <fieldset class="alert-rules">
+              <legend>Alert me for</legend>
+              <label><input type="checkbox" data-alert-rule="slot_detected" checked> Slots detected</label>
+              <label><input type="checkbox" data-alert-rule="booked" checked> Booking confirmed</label>
+              <label><input type="checkbox" data-alert-rule="error" checked> Runner errors</label>
+              <label class="quiet-hours-label">Quiet hours
+                <span><input type="time" id="quiet-start" aria-label="Quiet hours start">
+                to <input type="time" id="quiet-end" aria-label="Quiet hours end"></span>
+              </label>
+              <button class="text-button save-alert-rules" type="button">Save alert rules</button>
+            </fieldset>
           </div>
         </div>
       </header>
@@ -55,6 +68,36 @@
         <button class="refresh-button" id="refresh" type="button" aria-label="Refresh profiles">
           <span aria-hidden="true">↻</span> Refresh
         </button>
+      </section>
+
+      <section class="operations-panel" aria-labelledby="operations-title">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">LIVE OPERATIONS</p>
+            <h2 id="operations-title">Monitor board</h2>
+          </div>
+          <span id="board-updated" class="board-updated">Updating…</span>
+        </div>
+        <div id="operations-list" class="operations-list"></div>
+      </section>
+
+      <section class="availability-panel" aria-labelledby="availability-title">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">AVAILABILITY HISTORY</p>
+            <h2 id="availability-title">Observed booking options</h2>
+          </div>
+          <label class="history-range-label" for="history-days">Range
+            <select id="history-days">
+              <option value="7">7 days</option>
+              <option value="30" selected>30 days</option>
+              <option value="90">90 days</option>
+            </select>
+          </label>
+        </div>
+        <div id="availability-chart" class="availability-chart" role="img" aria-label="Availability history chart"></div>
+        <p id="availability-empty" class="timeline-empty">No availability checks have been recorded yet.</p>
+        <p class="gallery-notice">Availability is recorded about once per minute while a profile is running. History begins after the runner reports checks.</p>
       </section>
 
       <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
@@ -82,7 +125,7 @@
           <label class="field field-wide">
             <span>Profile ID</span>
             <input id="profile-id" name="id" required minlength="1" maxlength="100"
-                   pattern="[A-Za-z0-9_-]+" autocomplete="off"
+                   pattern="[A-Za-z0-9_\-]+" autocomplete="off"
                    title="Use letters, numbers, underscores, and hyphens only">
             <small>Letters, numbers, underscores, and hyphens only.</small>
           </label>
@@ -162,6 +205,12 @@
           <span class="status-badge"></span>
         </div>
         <span class="card-alert-count" hidden></span>
+        <div class="readiness-summary">
+          <div class="readiness-meter"><span></span></div>
+          <strong class="readiness-score">—%</strong>
+          <span class="readiness-caption">booking readiness</span>
+        </div>
+        <p class="profile-last-activity"></p>
         <dl class="profile-details">
           <div><dt>City</dt><dd class="profile-city"></dd></div>
           <div><dt>Application number</dt><dd class="profile-application"></dd></div>

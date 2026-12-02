@@ -1,29 +1,56 @@
 import asyncio
+import hashlib
+import hmac
 import os
 import re
+import secrets
 import shutil
 import time
 import uuid
+from datetime import datetime, timedelta
+from email.utils import parseaddr
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from dashboard_auth import (
+    PASSWORD_HASH_ENV,
+    SESSION_COOKIE,
+    SESSION_HOURS,
+    is_configured,
+    require_dashboard_session,
+    require_same_origin,
+    verify_password,
+)
 from database import Base, engine, get_db
-from models import Profile, ProfileNotification, ProfileScreenshot
+from models import (
+    AlertPreference,
+    AvailabilityObservation,
+    DashboardSession,
+    Profile,
+    ProfileNotification,
+    ProfileRun,
+    ProfileRunEvent,
+    ProfileScreenshot,
+)
 from schemas import (
+    AlertPreferenceResponse,
+    AlertPreferenceUpdate,
     ProfileCreateUpdate,
     ProfileDetailResponse,
+    LoginRequest,
+    DashboardProfileResponse,
     ProfileNotificationResponse,
     ProfileResponse,
+    ProfileRunResponse,
     RunnerProfileResponse,
     StatusUpdateRequest,
 )
@@ -33,23 +60,43 @@ load_dotenv()
 
 Base.metadata.create_all(bind=engine)
 
-app = FastAPI(title="Visa Slot Automation Backend")
+app = FastAPI(
+    title="Visa Slot Automation Backend",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
 
 UPLOAD_DIR = Path(__file__).parent / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 STATIC_DIR = Path(__file__).parent / "static"
-app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
+LOGIN_PAGE = STATIC_DIR / "login.html"
 
+
+@app.middleware("http")
+async def apply_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; img-src 'self'; script-src 'self'; "
+        "style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; "
+        "base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+    )
+    if request.url.scheme == "https":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    if request.url.path.startswith("/api/") or request.url.path.startswith("/uploads/"):
+        response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+dashboard_username = os.getenv("DASHBOARD_USERNAME", "")
+dashboard_password_hash = os.getenv(PASSWORD_HASH_ENV, "")
 API_SECRET = os.getenv("API_SECRET", "")
 GH_PAT = os.getenv("GH_PAT") or os.getenv("GH_TOKEN", "")
 GH_OWNER = os.getenv("GH_OWNER", "")
@@ -98,6 +145,92 @@ def add_notification(db: Session, profile_id: str, event_type: str, message: str
     )
 
 
+def add_run_event(
+    db: Session,
+    profile: Profile,
+    run_id: Optional[str],
+    event_type: str,
+    message: str,
+) -> None:
+    if not run_id:
+        return
+    run = db.query(ProfileRun).filter(ProfileRun.run_id == run_id).first()
+    if not run:
+        run = ProfileRun(
+            run_id=run_id,
+            profile_id=profile.id,
+            status="RUNNING",
+            mode="live",
+        )
+        db.add(run)
+        db.flush()
+    if run.profile_id != profile.id:
+        raise HTTPException(status_code=409, detail="Run does not belong to this profile")
+    db.add(ProfileRunEvent(run_id=run_id, event_type=event_type, message=message[:500]))
+
+
+def finish_run(db: Session, run_id: Optional[str], status: str) -> None:
+    if not run_id:
+        return
+    run = db.query(ProfileRun).filter(ProfileRun.run_id == run_id).first()
+    if run:
+        run.status = status
+        run.finished_at = datetime.utcnow()
+
+
+def alert_preferences(db: Session) -> AlertPreference:
+    preferences = db.query(AlertPreference).filter(AlertPreference.id == 1).first()
+    if not preferences:
+        preferences = AlertPreference(id=1)
+        db.add(preferences)
+        db.commit()
+        db.refresh(preferences)
+    return preferences
+
+
+def readiness_for(profile: Profile) -> dict:
+    phone = profile.phone.strip()
+    checks = [
+        ("name", "Applicant name", bool(profile.first_name.strip() and profile.surname.strip()),
+         "Both first name and surname are required."),
+        ("date_of_birth", "Date of birth", False, "Enter a valid date in DD.MM.YYYY format."),
+        ("phone", "Phone number", bool(re.fullmatch(r"\+?[0-9 ()-]{7,30}", phone)) and
+         sum(character.isdigit() for character in phone) >= 7,
+         "Enter a phone number with at least seven digits."),
+        ("email", "Email address", parseaddr(profile.email.strip())[1] == profile.email.strip() and
+         bool(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", profile.email.strip())),
+         "Enter a valid email address."),
+        ("application_number", "Visa application number", bool(profile.visa_app_no.strip()),
+         "Visa application number is required."),
+        ("city", "City / embassy", bool(profile.city.strip()), "Choose a city or embassy."),
+        ("service", "Service match", bool(profile.service_match.strip()), "Choose the service to monitor."),
+        ("note", "Note length", len(profile.note_text or "") <= 250,
+         "The note must not exceed 250 characters."),
+    ]
+    try:
+        datetime.strptime(profile.dob, "%d.%m.%Y")
+        dob_valid = True
+    except (TypeError, ValueError):
+        dob_valid = False
+    checks[1] = (
+        "date_of_birth",
+        "Date of birth",
+        dob_valid,
+        "Date is valid." if dob_valid else "Enter a valid date in DD.MM.YYYY format.",
+    )
+    serialized = [
+        {"key": key, "label": label, "passed": passed,
+         "message": "Ready." if passed else message}
+        for key, label, passed, message in checks
+    ]
+    score = round(100 * sum(item["passed"] for item in serialized) / len(serialized))
+    return {"score": score, "ready": score == 100, "checks": serialized}
+
+
+def require_dashboard(request: Request, db: Session = Depends(get_db)):
+    return require_dashboard_session(request, db)
+
+
 def profile_upload_dir(profile_id: str) -> Path:
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", profile_id):
         raise HTTPException(status_code=400, detail="Invalid profile ID")
@@ -108,8 +241,86 @@ def profile_upload_dir(profile_id: str) -> Path:
     return profile_dir
 
 
+@app.get("/login", include_in_schema=False)
+def login_page():
+    return FileResponse(LOGIN_PAGE, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/auth/me")
+def auth_state(request: Request, db: Session = Depends(get_db)):
+    if not is_configured():
+        return {"configured": False, "authenticated": False}
+    try:
+        require_dashboard_session(request, db)
+    except HTTPException as exc:
+        if exc.status_code == 401:
+            return {"configured": True, "authenticated": False}
+        raise
+    return {"configured": True, "authenticated": True, "username": dashboard_username}
+
+
+@app.post("/api/auth/login")
+def login(payload: LoginRequest, request: Request, response: Response, db: Session = Depends(get_db)):
+    require_same_origin(request)
+    if not is_configured():
+        raise HTTPException(
+            status_code=503,
+            detail=f"Set DASHBOARD_USERNAME and {PASSWORD_HASH_ENV} to configure login.",
+        )
+    username_matches = hmac.compare_digest(payload.username, dashboard_username)
+    password_matches = verify_password(payload.password, dashboard_password_hash)
+    if not (username_matches and password_matches):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
+    now = datetime.utcnow()
+    db.query(DashboardSession).filter(DashboardSession.expires_at <= now).delete(
+        synchronize_session=False
+    )
+    existing_cookie = request.cookies.get(SESSION_COOKIE)
+    if existing_cookie:
+        db.query(DashboardSession).filter(
+            DashboardSession.token_hash == hashlib.sha256(existing_cookie.encode()).hexdigest()
+        ).delete(synchronize_session=False)
+    db.add(
+        DashboardSession(
+            token_hash=token_hash,
+            expires_at=now + timedelta(hours=SESSION_HOURS),
+        )
+    )
+    db.commit()
+    response.set_cookie(
+        SESSION_COOKIE,
+        raw_token,
+        max_age=SESSION_HOURS * 60 * 60,
+        httponly=True,
+        secure=request.url.scheme == "https",
+        samesite="strict",
+        path="/",
+    )
+    return {"authenticated": True, "username": dashboard_username}
+
+
+@app.post("/api/auth/logout")
+def logout(
+    request: Request,
+    response: Response,
+    session: DashboardSession = Depends(require_dashboard),
+    db: Session = Depends(get_db),
+):
+    db.delete(session)
+    db.commit()
+    response.delete_cookie(SESSION_COOKIE, path="/", httponly=True, samesite="strict")
+    return {"authenticated": False}
+
+
 @app.post("/api/profiles", response_model=ProfileResponse)
-def upsert_profile(payload: ProfileCreateUpdate, db: Session = Depends(get_db)):
+def upsert_profile(
+    payload: ProfileCreateUpdate,
+    _: DashboardSession = Depends(require_dashboard),
+    db: Session = Depends(get_db),
+):
     profile = db.query(Profile).filter(Profile.id == payload.id).first()
     if not profile:
         profile = Profile(id=payload.id, status="STOPPED")
@@ -130,17 +341,38 @@ def upsert_profile(payload: ProfileCreateUpdate, db: Session = Depends(get_db)):
     return profile
 
 
-@app.get("/api/profiles", response_model=list[ProfileResponse])
-def list_profiles(db: Session = Depends(get_db)):
-    return db.query(Profile).order_by(Profile.id).all()
+@app.get("/api/profiles", response_model=list[DashboardProfileResponse])
+def list_profiles(
+    _: DashboardSession = Depends(require_dashboard),
+    db: Session = Depends(get_db),
+):
+    profiles = db.query(Profile).order_by(Profile.id).all()
+    return [
+        {
+            **ProfileResponse.model_validate(profile).model_dump(),
+            "readiness": readiness_for(profile),
+            "last_activity_at": db.query(func.max(ProfileNotification.created_at))
+            .filter(ProfileNotification.profile_id == profile.id)
+            .scalar(),
+        }
+        for profile in profiles
+    ]
 
 
 @app.get("/api/profiles/{profile_id}", response_model=ProfileDetailResponse)
-def get_profile(profile_id: str, db: Session = Depends(get_db)):
+def get_profile(
+    profile_id: str,
+    _: DashboardSession = Depends(require_dashboard),
+    db: Session = Depends(get_db),
+):
     profile = db.query(Profile).filter(Profile.id == profile_id).first()
     if not profile:
         raise HTTPException(status_code=404, detail="Profile not found")
-    return profile
+    return {
+        **ProfileResponse.model_validate(profile).model_dump(),
+        "readiness": readiness_for(profile),
+        "screenshots": profile.screenshots,
+    }
 
 
 @app.post("/api/profile/screenshot")
@@ -197,6 +429,25 @@ async def upload_profile_screenshot(
     }
 
 
+@app.get("/uploads/{profile_id}/{filename}", include_in_schema=False)
+def get_profile_screenshot(
+    profile_id: str,
+    filename: str,
+    _: DashboardSession = Depends(require_dashboard),
+):
+    profile_dir = profile_upload_dir(profile_id)
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,180}", filename):
+        raise HTTPException(status_code=404, detail="Screenshot not found")
+    file_path = (profile_dir / filename).resolve()
+    if file_path.parent != profile_dir or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="Screenshot not found")
+    return FileResponse(
+        file_path,
+        media_type="image/png",
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
 @app.get(
     "/api/profiles/{profile_id}/notifications",
     response_model=list[ProfileNotificationResponse],
@@ -204,6 +455,7 @@ async def upload_profile_screenshot(
 def list_profile_notifications(
     profile_id: str,
     after_id: int = Query(default=0, ge=0),
+    _: DashboardSession = Depends(require_dashboard),
     db: Session = Depends(get_db),
 ):
     profile_exists = db.query(Profile.id).filter(Profile.id == profile_id).first()
@@ -226,6 +478,7 @@ def list_profile_notifications(
 @app.get("/api/notifications", response_model=list[ProfileNotificationResponse])
 def list_notifications(
     after_id: int = Query(default=0, ge=0),
+    _: DashboardSession = Depends(require_dashboard),
     db: Session = Depends(get_db),
 ):
     return (
@@ -238,13 +491,225 @@ def list_notifications(
 
 
 @app.get("/api/notifications/latest-id")
-def latest_notification_id(db: Session = Depends(get_db)):
+def latest_notification_id(
+    _: DashboardSession = Depends(require_dashboard),
+    db: Session = Depends(get_db),
+):
     latest_id = db.query(func.max(ProfileNotification.id)).scalar()
     return {"id": latest_id or 0}
 
 
+@app.get("/api/alerts/preferences", response_model=AlertPreferenceResponse)
+def get_alert_preferences(
+    _: DashboardSession = Depends(require_dashboard),
+    db: Session = Depends(get_db),
+):
+    return alert_preferences(db)
+
+
+@app.put("/api/alerts/preferences", response_model=AlertPreferenceResponse)
+def save_alert_preferences(
+    payload: AlertPreferenceUpdate,
+    _: DashboardSession = Depends(require_dashboard),
+    db: Session = Depends(get_db),
+):
+    preferences = alert_preferences(db)
+    for key, value in payload.model_dump().items():
+        setattr(preferences, key, value)
+    db.commit()
+    db.refresh(preferences)
+    return preferences
+
+
+@app.get("/api/availability/history")
+def availability_history(
+    days: int = Query(default=30, ge=1, le=90),
+    profile_id: Optional[str] = Query(default=None, max_length=100),
+    _: DashboardSession = Depends(require_dashboard),
+    db: Session = Depends(get_db),
+):
+    cutoff = datetime.utcnow() - timedelta(days=days)
+    query = db.query(AvailabilityObservation).filter(
+        AvailabilityObservation.observed_at >= cutoff
+    )
+    if profile_id:
+        query = query.filter(AvailabilityObservation.profile_id == profile_id)
+    observations = query.order_by(AvailabilityObservation.observed_at).limit(10_000).all()
+
+    daily = {}
+    for observation in observations:
+        day = observation.observed_at.strftime("%Y-%m-%d")
+        key = (day, observation.city)
+        bucket = daily.setdefault(
+            key,
+            {
+                "date": day,
+                "city": observation.city,
+                "checks": 0,
+                "available_checks": 0,
+                "services": set(),
+            },
+        )
+        bucket["checks"] += 1
+        services = observation.available_services or []
+        if services:
+            bucket["available_checks"] += 1
+            bucket["services"].update(services)
+    return {
+        "days": days,
+        "observations": [
+            {**bucket, "services": sorted(bucket["services"])}
+            for _, bucket in sorted(daily.items())
+        ],
+    }
+
+
+@app.get("/api/profiles/{profile_id}/runs", response_model=list[ProfileRunResponse])
+def profile_runs(
+    profile_id: str,
+    limit: int = Query(default=25, ge=1, le=100),
+    _: DashboardSession = Depends(require_dashboard),
+    db: Session = Depends(get_db),
+):
+    profile_exists = db.query(Profile.id).filter(Profile.id == profile_id).first()
+    if not profile_exists:
+        raise HTTPException(status_code=404, detail="Profile not found")
+    return (
+        db.query(ProfileRun)
+        .filter(ProfileRun.profile_id == profile_id)
+        .order_by(ProfileRun.started_at.desc())
+        .limit(limit)
+        .all()
+    )
+
+
+@app.get("/api/profiles/{profile_id}/report")
+def profile_report(
+    profile_id: str,
+    _: DashboardSession = Depends(require_dashboard),
+    db: Session = Depends(get_db),
+):
+    profile = db.query(Profile).filter(Profile.id == profile_id).first()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Profile not found")
+
+    try:
+        from reportlab.lib import colors
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.styles import getSampleStyleSheet
+        from reportlab.lib.units import mm
+        from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+    except ImportError as exc:
+        raise HTTPException(status_code=503, detail="PDF report support is not installed") from exc
+
+    from io import BytesIO
+    from xml.sax.saxutils import escape
+
+    buffer = BytesIO()
+    document = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        rightMargin=18 * mm,
+        leftMargin=18 * mm,
+        topMargin=16 * mm,
+        bottomMargin=16 * mm,
+    )
+    styles = getSampleStyleSheet()
+    story = [
+        Paragraph("Applicant activity report", styles["Title"]),
+        Paragraph(
+            f"{escape(profile.first_name)} {escape(profile.surname)} · {escape(profile.id)}",
+            styles["Heading2"],
+        ),
+        Paragraph(f"Generated {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}", styles["Normal"]),
+        Spacer(1, 8 * mm),
+    ]
+    applicant_data = [
+        ["Field", "Value"],
+        ["Status", profile.status],
+        ["City / embassy", profile.city],
+        ["Date of birth", profile.dob],
+        ["Phone", profile.phone],
+        ["Email", profile.email],
+        ["Application number", profile.visa_app_no],
+        ["Service match", profile.service_match],
+        ["Readiness score", f"{readiness_for(profile)['score']}%"],
+        ["Note", profile.note_text],
+    ]
+    table = Table(applicant_data, colWidths=[42 * mm, 130 * mm], repeatRows=1)
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#4059db")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#dce1ec")),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 7),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 7),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.extend([table, Spacer(1, 8 * mm), Paragraph("Run replay", styles["Heading2"])])
+
+    runs = (
+        db.query(ProfileRun)
+        .filter(ProfileRun.profile_id == profile_id)
+        .order_by(ProfileRun.started_at.desc())
+        .limit(25)
+        .all()
+    )
+    if not runs:
+        story.append(Paragraph("No run history has been recorded.", styles["BodyText"]))
+    for run in runs:
+        story.append(Paragraph(
+            f"{escape(run.status)} · {escape(run.mode)} · "
+            f"{run.started_at.strftime('%Y-%m-%d %H:%M UTC')} · run {escape(run.run_id)}",
+            styles["Heading3"],
+        ))
+        for event in run.events:
+            story.append(Paragraph(
+                f"{event.created_at.strftime('%H:%M:%S')} · "
+                f"{escape(event.event_type.replace('_', ' '))}: {escape(event.message)}",
+                styles["BodyText"],
+            ))
+        story.append(Spacer(1, 3 * mm))
+
+    story.append(Paragraph("Availability history", styles["Heading2"]))
+    observations = (
+        db.query(AvailabilityObservation)
+        .filter(AvailabilityObservation.profile_id == profile_id)
+        .order_by(AvailabilityObservation.observed_at.desc())
+        .limit(30)
+        .all()
+    )
+    for observation in reversed(observations):
+        names = ", ".join(observation.available_services or []) or "No services available"
+        story.append(Paragraph(
+            f"{observation.observed_at.strftime('%Y-%m-%d %H:%M UTC')} · "
+            f"{escape(observation.city)} · {escape(names)}",
+            styles["BodyText"],
+        ))
+    if not observations:
+        story.append(Paragraph("No availability observations have been recorded.", styles["BodyText"]))
+
+    document.build(story)
+    safe_profile_id = re.sub(r"[^A-Za-z0-9_-]", "_", profile.id)
+    filename = f"profile-{safe_profile_id}-report.pdf"
+    return Response(
+        content=buffer.getvalue(),
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
 @app.delete("/api/profiles/{profile_id}")
-def delete_profile(profile_id: str, db: Session = Depends(get_db)):
+def delete_profile(
+    profile_id: str,
+    _: DashboardSession = Depends(require_dashboard),
+    db: Session = Depends(get_db),
+):
     profile = db.query(Profile).filter(Profile.id == profile_id).first()
     if not profile:
         raise HTTPException(status_code=404, detail="Profile not found")
@@ -255,6 +720,21 @@ def delete_profile(profile_id: str, db: Session = Depends(get_db)):
         )
 
     screenshot_dir = profile_upload_dir(profile.id)
+    db.query(AvailabilityObservation).filter(
+        AvailabilityObservation.profile_id == profile_id
+    ).delete(synchronize_session=False)
+    run_ids = [
+        row[0] for row in db.query(ProfileRun.run_id).filter(
+            ProfileRun.profile_id == profile_id
+        ).all()
+    ]
+    if run_ids:
+        db.query(ProfileRunEvent).filter(ProfileRunEvent.run_id.in_(run_ids)).delete(
+            synchronize_session=False
+        )
+        db.query(ProfileRun).filter(ProfileRun.run_id.in_(run_ids)).delete(
+            synchronize_session=False
+        )
     db.query(ProfileNotification).filter(
         ProfileNotification.profile_id == profile_id
     ).delete(synchronize_session=False)
@@ -302,11 +782,44 @@ def update_profile_status(
     if payload.status == "RUNNING" and profile.status != "RUNNING":
         raise HTTPException(status_code=409, detail="Profile is no longer RUNNING")
 
+    run_id = payload.active_run_id or profile.active_run_id
+    if run_id:
+        run_exists = db.query(ProfileRun.run_id).filter(ProfileRun.run_id == run_id).first()
+        if payload.event_type:
+            add_run_event(
+                db,
+                profile,
+                run_id,
+                payload.event_type,
+                payload.message or payload.event_type.replace("_", " ").title(),
+            )
+        elif not run_exists and payload.status == "RUNNING":
+            add_run_event(db, profile, run_id, "BOT_STARTED", "Runner started.")
+        elif run_exists and payload.status in ("BOOKED", "STOPPED", "ERROR"):
+            add_run_event(
+                db,
+                profile,
+                run_id,
+                payload.status,
+                payload.error_message or payload.status.replace("_", " ").title(),
+            )
+
     profile.status = payload.status
     if payload.active_run_id is not None:
         profile.active_run_id = payload.active_run_id
-    if payload.status in ("BOOKED", "STOPPED"):
+    if payload.status in ("BOOKED", "STOPPED", "ERROR"):
         profile.active_run_id = None
+        finish_run(db, run_id, payload.status)
+
+    if payload.availability_checked:
+        db.add(
+            AvailabilityObservation(
+                profile_id=profile.id,
+                run_id=run_id,
+                city=payload.city or profile.city,
+                available_services=payload.available_services,
+            )
+        )
 
     event_type = payload.event_type
     event_message = payload.message
@@ -317,11 +830,12 @@ def update_profile_status(
         event_type = "ERROR"
         event_message = event_message or payload.error_message or "The runner reported an error."
     if event_type:
+        event_message = event_message or event_type.replace("_", " ").title()
         add_notification(
             db,
             profile.id,
             event_type,
-            event_message or event_type.replace("_", " ").title(),
+            event_message,
         )
 
     db.commit()
@@ -332,7 +846,7 @@ def update_profile_status(
 @app.post("/api/start/{profile_id}")
 async def start_profile_monitor(
     profile_id: str,
-    rehearsal: bool = Query(default=False),
+    _: DashboardSession = Depends(require_dashboard),
     db: Session = Depends(get_db),
 ):
     profile = db.query(Profile).filter(Profile.id == profile_id).first()
@@ -342,6 +856,13 @@ async def start_profile_monitor(
         raise HTTPException(status_code=409, detail="Stop the existing run before starting again")
     if profile.status == "BOOKED":
         raise HTTPException(status_code=409, detail="A BOOKED profile cannot be started")
+    readiness = readiness_for(profile)
+    if not readiness["ready"]:
+        issues = [check["label"] for check in readiness["checks"] if not check["passed"]]
+        raise HTTPException(
+            status_code=409,
+            detail=f"Resolve booking readiness checks before starting: {', '.join(issues)}",
+        )
 
     dispatch_url = (
         f"https://api.github.com/repos/{GH_OWNER}/{GH_REPO}"
@@ -376,13 +897,7 @@ async def start_profile_monitor(
             resp = await client.post(
                 dispatch_url,
                 headers=headers,
-                json={
-                    "ref": GH_REF,
-                    "inputs": {
-                        "profile_id": profile_id,
-                        "rehearsal": "1" if rehearsal else "0",
-                    },
-                },
+                json={"ref": GH_REF, "inputs": {"profile_id": profile_id}},
             )
             if resp.status_code not in (200, 201, 204):
                 raise HTTPException(
@@ -421,13 +936,12 @@ async def start_profile_monitor(
     db.refresh(profile)
     if profile.status == "RUNNING" and run_id:
         profile.active_run_id = run_id
+        add_run_event(db, profile, run_id, "BOT_STARTED", "Workflow dispatched; runner starting.")
     add_notification(
         db,
         profile.id,
         "BOT_STARTED",
-        "Rehearsal dispatched; no appointment will be submitted."
-        if rehearsal
-        else "Workflow dispatched; monitoring is starting.",
+        "Workflow dispatched; monitoring is starting.",
     )
     db.commit()
     db.refresh(profile)
@@ -437,12 +951,15 @@ async def start_profile_monitor(
         "profile_id": profile.id,
         "status": profile.status,
         "active_run_id": profile.active_run_id,
-        "rehearsal": rehearsal,
     }
 
 
 @app.post("/api/stop/{profile_id}")
-async def stop_profile_monitor(profile_id: str, db: Session = Depends(get_db)):
+async def stop_profile_monitor(
+    profile_id: str,
+    _: DashboardSession = Depends(require_dashboard),
+    db: Session = Depends(get_db),
+):
     profile = db.query(Profile).filter(Profile.id == profile_id).first()
     if not profile:
         raise HTTPException(status_code=404, detail="Profile not found")
@@ -450,6 +967,14 @@ async def stop_profile_monitor(profile_id: str, db: Session = Depends(get_db)):
     run_id_to_cancel = profile.active_run_id
     profile.status = "STOPPED"
     profile.active_run_id = None
+    add_run_event(
+        db,
+        profile,
+        run_id_to_cancel,
+        "BOT_STOPPED",
+        "Stop requested from the dashboard.",
+    )
+    finish_run(db, run_id_to_cancel, "STOPPED")
     add_notification(db, profile.id, "BOT_STOPPED", "Stop requested from the dashboard.")
     db.commit()
     db.refresh(profile)
@@ -479,7 +1004,12 @@ async def stop_profile_monitor(profile_id: str, db: Session = Depends(get_db)):
 
 @app.get("/profile/{profile_id}", include_in_schema=False)
 def profile_page(profile_id: str):
-    return FileResponse(STATIC_DIR / "profile.html")
+    return FileResponse(STATIC_DIR / "profile.html", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/", include_in_schema=False)
+def dashboard_page():
+    return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-store"})
 
 
 app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="dashboard")

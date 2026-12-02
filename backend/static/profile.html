@@ -6,6 +6,7 @@
     <meta name="theme-color" content="#f5f7fb">
     <title>Applicant profile</title>
     <link rel="stylesheet" href="/dashboard.css">
+    <script src="/auth.js" defer></script>
     <script src="/notifications.js" defer></script>
     <script src="/profile.js" defer></script>
   </head>
@@ -37,12 +38,25 @@
                 <button class="text-button enable-desktop-alerts" type="button">Enable desktop alerts</button>
                 <button class="text-button toggle-alert-sound" type="button">Turn sound on</button>
               </div>
+              <fieldset class="alert-rules">
+                <legend>Alert me for</legend>
+                <label><input type="checkbox" data-alert-rule="slot_detected" checked> Slots detected</label>
+                <label><input type="checkbox" data-alert-rule="booked" checked> Booking confirmed</label>
+                <label><input type="checkbox" data-alert-rule="error" checked> Runner errors</label>
+                <label class="quiet-hours-label">Quiet hours
+                  <span><input type="time" id="quiet-start" aria-label="Quiet hours start">
+                  to <input type="time" id="quiet-end" aria-label="Quiet hours end"></span>
+                </label>
+                <button class="text-button save-alert-rules" type="button">Save alert rules</button>
+              </fieldset>
             </div>
           </div>
           <button class="button button-start" id="start-profile" type="button">Start</button>
           <button class="button button-stop" id="stop-profile" type="button">Stop</button>
           <button class="button button-secondary" id="edit-profile" type="button">Edit</button>
+          <a class="button button-secondary" id="download-report" href="#">Download report</a>
           <button class="button button-danger" id="delete-profile" type="button">Delete</button>
+          <button class="button button-secondary sign-out-button" type="button">Sign out</button>
         </div>
       </header>
 
@@ -60,6 +74,18 @@
           <div id="applicant-info" class="applicant-info"></div>
         </section>
 
+        <section class="detail-panel readiness-panel">
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow">PRE-FLIGHT CHECK</p>
+              <h2>Booking readiness</h2>
+            </div>
+            <strong id="readiness-score" class="readiness-score">—%</strong>
+          </div>
+          <div class="readiness-meter"><span id="readiness-meter-fill"></span></div>
+          <ul id="readiness-checks" class="readiness-checks"></ul>
+        </section>
+
         <section class="detail-panel timeline-panel">
           <div class="section-heading">
             <div>
@@ -70,6 +96,23 @@
           </div>
           <ol id="activity-timeline" class="activity-timeline"></ol>
           <p id="timeline-empty" class="timeline-empty" hidden>No activity yet. Events will appear here as the runner reports them.</p>
+        </section>
+
+        <section class="detail-panel run-replay-panel">
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow">RUN REPLAY</p>
+              <h2>Replay a run</h2>
+            </div>
+            <div class="replay-controls">
+              <select id="run-selector" aria-label="Select run" disabled><option>No runs recorded</option></select>
+              <button id="replay-play" class="button button-secondary" type="button" disabled>Play</button>
+              <button id="replay-pause" class="button button-secondary" type="button" disabled>Pause</button>
+            </div>
+          </div>
+          <input id="replay-position" class="replay-position" type="range" min="0" max="0" value="0" disabled aria-label="Replay event position">
+          <p id="replay-event" class="replay-event">Run events will appear here.</p>
+          <ol id="replay-timeline" class="replay-timeline"></ol>
         </section>
 
         <section class="detail-panel gallery-panel">

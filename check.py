@@ -77,7 +77,15 @@ def ensure_profile_running():
     update_backend_status("RUNNING")
 
 
-def update_backend_status(status, error_message=None, event_type=None, message=None):
+def update_backend_status(
+    status,
+    error_message=None,
+    event_type=None,
+    message=None,
+    availability_checked=False,
+    city=None,
+    available_services=None,
+):
     body = {
         "id": PROFILE_ID,
         "status": status,
@@ -85,6 +93,9 @@ def update_backend_status(status, error_message=None, event_type=None, message=N
         "error_message": error_message,
         "event_type": event_type,
         "message": message,
+        "availability_checked": availability_checked,
+        "city": city,
+        "available_services": available_services or [],
     }
     try:
         response = requests.post(
@@ -487,6 +498,7 @@ def main():
         notify("TEST: the bot can post here.")
 
     start = time.time()
+    last_availability_report = 0.0
     last_key, last_alert, load_fails, booked = None, 0.0, 0, False
 
     with sync_playwright() as p:
@@ -511,6 +523,17 @@ def main():
                     services = get_services(page, CITY)
                     stamp = time.strftime("%H:%M:%S")
                     print(f"[{stamp}] {CITY} services:", services)
+                    if (
+                        services is not None
+                        and time.monotonic() - last_availability_report >= 60
+                    ):
+                        update_backend_status(
+                            "RUNNING",
+                            availability_checked=True,
+                            city=CITY,
+                            available_services=services,
+                        )
+                        last_availability_report = time.monotonic()
 
                     if TEST_MODE:
                         notify(f"TEST: {CITY} services right now: {services or 'none'}")

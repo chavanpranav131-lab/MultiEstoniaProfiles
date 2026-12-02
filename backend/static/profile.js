@@ -6,6 +6,8 @@ let profile;
 let latestEventId = 0;
 let confirmHandler;
 let renderedScreenshotIds = "";
+let selectedRun;
+let replayTimer;
 
 async function api(path, options = {}) {
   const response = await fetch(path, {
@@ -77,6 +79,9 @@ function renderProfile() {
   document.title = `${profile.first_name} ${profile.surname} · Profile`;
   setStatus(profile.status);
   renderScreenshots();
+  renderReadiness(profile.readiness);
+  document.querySelector("#download-report").href =
+    `/api/profiles/${encodeURIComponent(profile.id)}/report`;
   applicantInfo.replaceChildren();
 
   const fields = [
@@ -116,6 +121,22 @@ function renderProfile() {
     content.append(heading, text);
     row.append(content, copy);
     applicantInfo.append(row);
+  }
+}
+
+function renderReadiness(readiness) {
+  if (!readiness) return;
+  document.querySelector("#readiness-score").textContent = `${readiness.score}%`;
+  const meter = document.querySelector("#readiness-meter-fill");
+  meter.style.width = `${readiness.score}%`;
+  meter.classList.toggle("is-ready", readiness.ready);
+  const list = document.querySelector("#readiness-checks");
+  list.replaceChildren();
+  for (const check of readiness.checks) {
+    const item = document.createElement("li");
+    item.classList.toggle("is-passed", check.passed);
+    item.textContent = `${check.label}: ${check.message}`;
+    list.append(item);
   }
 }
 
@@ -232,6 +253,82 @@ async function refreshTimeline() {
   }
 }
 
+function setReplayPosition(index) {
+  if (!selectedRun || !selectedRun.events.length) return;
+  const safeIndex = Math.max(0, Math.min(index, selectedRun.events.length - 1));
+  const slider = document.querySelector("#replay-position");
+  slider.value = safeIndex;
+  document.querySelector("#replay-event").textContent =
+    `${formatTime(selectedRun.events[safeIndex].created_at)} · ` +
+    `${selectedRun.events[safeIndex].event_type.replaceAll("_", " ")}: ` +
+    selectedRun.events[safeIndex].message;
+  document.querySelectorAll("#replay-timeline li").forEach((item, itemIndex) => {
+    item.classList.toggle("is-active", itemIndex === safeIndex);
+  });
+}
+
+function renderSelectedRun() {
+  const selector = document.querySelector("#run-selector");
+  selectedRun = window.profileRuns?.find((run) => run.run_id === selector.value);
+  const slider = document.querySelector("#replay-position");
+  const play = document.querySelector("#replay-play");
+  const pause = document.querySelector("#replay-pause");
+  const timelineList = document.querySelector("#replay-timeline");
+  timelineList.replaceChildren();
+  clearInterval(replayTimer);
+  replayTimer = null;
+  if (!selectedRun || !selectedRun.events.length) {
+    slider.disabled = true;
+    play.disabled = true;
+    pause.disabled = true;
+    document.querySelector("#replay-event").textContent =
+      selectedRun ? "No events were recorded for this run." : "Run events will appear here.";
+    return;
+  }
+
+  slider.disabled = false;
+  play.disabled = false;
+  pause.disabled = false;
+  slider.max = selectedRun.events.length - 1;
+  for (const event of selectedRun.events) {
+    const item = document.createElement("li");
+    item.textContent =
+      `${formatTime(event.created_at)} · ${event.event_type.replaceAll("_", " ")}: ${event.message}`;
+    timelineList.append(item);
+  }
+  setReplayPosition(0);
+}
+
+async function refreshRuns() {
+  try {
+    const runs = await api(`/api/profiles/${encodeURIComponent(profileId)}/runs`);
+    const selector = document.querySelector("#run-selector");
+    const previous = selector.value;
+    selector.replaceChildren();
+    window.profileRuns = runs;
+    if (!runs.length) {
+      selector.add(new Option("No runs recorded", ""));
+      selector.disabled = true;
+      renderSelectedRun();
+      return;
+    }
+    selector.disabled = false;
+    for (const run of runs) {
+      const option = new Option(
+        `${run.status} · ${formatTime(run.started_at)} · ${run.run_id}`,
+        run.run_id,
+      );
+      selector.add(option);
+    }
+    selector.value = runs.some((run) => run.run_id === previous)
+      ? previous
+      : runs[0].run_id;
+    renderSelectedRun();
+  } catch (error) {
+    console.error("Could not load run replay:", error);
+  }
+}
+
 async function runAction(action) {
   const path = `/api/${action}/${encodeURIComponent(profile.id)}`;
   try {
@@ -246,6 +343,10 @@ async function runAction(action) {
 
 async function startProfile() {
   if (!profile) return;
+  if (!profile.readiness?.ready) {
+    showToast("Resolve the booking-readiness checks before starting.", "error");
+    return;
+  }
   const confirmed = await confirmAction({
     title: `Start live monitoring for ${profile.first_name} ${profile.surname}?`,
     message: "This dispatches a live workflow. Please verify the profile details before continuing.",
@@ -292,11 +393,34 @@ document.querySelector("#confirm-dialog").addEventListener("cancel", () => {
     confirmHandler = null;
   }
 });
+document.querySelector("#run-selector").addEventListener("change", renderSelectedRun);
+document.querySelector("#replay-position").addEventListener("input", (event) => {
+  setReplayPosition(Number(event.target.value));
+});
+document.querySelector("#replay-play").addEventListener("click", () => {
+  if (!selectedRun?.events.length || replayTimer) return;
+  let position = Number(document.querySelector("#replay-position").value);
+  if (position >= selectedRun.events.length - 1) position = -1;
+  replayTimer = setInterval(() => {
+    position += 1;
+    setReplayPosition(position);
+    if (position >= selectedRun.events.length - 1) {
+      clearInterval(replayTimer);
+      replayTimer = null;
+    }
+  }, 1200);
+});
+document.querySelector("#replay-pause").addEventListener("click", () => {
+  clearInterval(replayTimer);
+  replayTimer = null;
+});
 document.querySelector("#close-screenshot").addEventListener("click", () => {
   document.querySelector("#screenshot-dialog").close();
 });
 
 refreshProfile();
 refreshTimeline();
+refreshRuns();
 setInterval(refreshProfile, 15000);
 setInterval(refreshTimeline, 10000);
+setInterval(refreshRuns, 30000);

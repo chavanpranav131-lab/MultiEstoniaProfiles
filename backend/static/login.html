@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f5f7fb">
+    <title>Sign in · Profile Dashboard</title>
+    <link rel="stylesheet" href="/dashboard.css">
+    <script src="/login.js" defer></script>
+  </head>
+  <body>
+    <main class="login-shell">
+      <form class="login-card" id="login-form">
+        <p class="eyebrow">PRIVATE WORKSPACE</p>
+        <h1>Sign in</h1>
+        <p class="subtitle">Authenticate to manage profiles and booking runs.</p>
+        <label class="field">
+          <span>Username</span>
+          <input name="username" required autocomplete="username" maxlength="100">
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input name="password" type="password" required autocomplete="current-password" maxlength="200">
+        </label>
+        <div id="login-error" class="form-error" role="alert" hidden></div>
+        <p id="login-setup" class="login-setup" hidden></p>
+        <button id="login-submit" class="button button-primary" type="submit">Sign in</button>
+      </form>
+    </main>
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  </body>
+</html>
