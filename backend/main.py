@@ -330,7 +330,11 @@ def update_profile_status(
 
 
 @app.post("/api/start/{profile_id}")
-async def start_profile_monitor(profile_id: str, db: Session = Depends(get_db)):
+async def start_profile_monitor(
+    profile_id: str,
+    rehearsal: bool = Query(default=False),
+    db: Session = Depends(get_db),
+):
     profile = db.query(Profile).filter(Profile.id == profile_id).first()
     if not profile:
         raise HTTPException(status_code=404, detail="Profile not found")
@@ -372,7 +376,13 @@ async def start_profile_monitor(profile_id: str, db: Session = Depends(get_db)):
             resp = await client.post(
                 dispatch_url,
                 headers=headers,
-                json={"ref": GH_REF, "inputs": {"profile_id": profile_id}},
+                json={
+                    "ref": GH_REF,
+                    "inputs": {
+                        "profile_id": profile_id,
+                        "rehearsal": "1" if rehearsal else "0",
+                    },
+                },
             )
             if resp.status_code not in (200, 201, 204):
                 raise HTTPException(
@@ -415,7 +425,9 @@ async def start_profile_monitor(profile_id: str, db: Session = Depends(get_db)):
         db,
         profile.id,
         "BOT_STARTED",
-        "Workflow dispatched; monitoring is starting.",
+        "Rehearsal dispatched; no appointment will be submitted."
+        if rehearsal
+        else "Workflow dispatched; monitoring is starting.",
     )
     db.commit()
     db.refresh(profile)
@@ -425,6 +437,7 @@ async def start_profile_monitor(profile_id: str, db: Session = Depends(get_db)):
         "profile_id": profile.id,
         "status": profile.status,
         "active_run_id": profile.active_run_id,
+        "rehearsal": rehearsal,
     }
 
 

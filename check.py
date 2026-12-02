@@ -584,6 +584,12 @@ def main():
                 break
             time.sleep(max(1.0, INTERVAL - (time.time() - t0)))
 
+        if DRY_RUN:
+            update_backend_status(
+                "STOPPED",
+                event_type="BOT_STOPPED",
+                message="Rehearsal finished without submitting an appointment.",
+            )
         browser.close()
 
     if telegram_failed:

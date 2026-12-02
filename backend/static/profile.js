@@ -64,6 +64,8 @@ function setStatus(status) {
   badge.className = `status-badge status-${status.toLowerCase()}`;
   document.querySelector("#start-profile").disabled =
     status === "RUNNING" || status === "BOOKED" || Boolean(profile.active_run_id);
+  document.querySelector("#rehearse-profile").disabled =
+    status === "RUNNING" || status === "BOOKED" || Boolean(profile.active_run_id);
   document.querySelector("#stop-profile").disabled =
     status !== "RUNNING" && !profile.active_run_id;
   document.querySelector("#delete-profile").disabled =
@@ -232,29 +234,40 @@ async function refreshTimeline() {
   }
 }
 
-async function runAction(action) {
+async function runAction(action, rehearsal = false) {
+  const suffix = rehearsal ? "?rehearsal=true" : "";
+  const path = `/api/${action}/${encodeURIComponent(profile.id)}${suffix}`;
   try {
-    await api(`/api/${action}/${encodeURIComponent(profile.id)}`, { method: "POST" });
-    showToast(action === "start" ? "Bot started." : "Bot stop requested.");
+    await api(path, { method: "POST" });
+    const message = rehearsal
+      ? "Rehearsal started."
+      : action === "start"
+        ? "Bot started."
+        : "Bot stop requested.";
+    showToast(message);
     await refreshProfile();
   } catch (error) {
     showToast(`Could not ${action} profile: ${error.message}`, "error");
   }
 }
 
-async function startProfile() {
+async function startProfile(rehearsal = false) {
   if (!profile) return;
   const confirmed = await confirmAction({
-    title: `Start live monitoring for ${profile.first_name} ${profile.surname}?`,
-    message: "This dispatches a live workflow. Please verify the profile details before continuing.",
+    title: rehearsal
+      ? `Run a rehearsal for ${profile.first_name} ${profile.surname}?`
+      : `Start live monitoring for ${profile.first_name} ${profile.surname}?`,
+    message: rehearsal
+      ? "This sends this profile's details to the appointment site and captures screenshots, then stops before the final CAPTCHA. It will not submit a booking."
+      : "This dispatches a live workflow. Please verify the profile details before continuing.",
     checklist: [
       ["Embassy / city", profile.city],
       ["Application number", profile.visa_app_no],
       ["Note text", profile.note_text],
     ],
-    acceptText: "Start live monitoring",
+    acceptText: rehearsal ? "Start rehearsal" : "Start live monitoring",
   });
-  if (confirmed) await runAction("start");
+  if (confirmed) await runAction("start", rehearsal);
 }
 
 async function deleteProfile() {
@@ -276,6 +289,7 @@ async function deleteProfile() {
 }
 
 document.querySelector("#start-profile").addEventListener("click", startProfile);
+document.querySelector("#rehearse-profile").addEventListener("click", () => startProfile(true));
 document.querySelector("#stop-profile").addEventListener("click", () => runAction("stop"));
 document.querySelector("#edit-profile").addEventListener("click", () => {
   window.location.href = `/?edit=${encodeURIComponent(profileId)}`;

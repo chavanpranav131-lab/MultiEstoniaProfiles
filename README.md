@@ -41,6 +41,9 @@ Runs are serialized per profile and can run concurrently across different
 profiles. Each runner checks the backend at startup and about once per minute;
 stopping a profile also prevents the self-chained run from continuing. Screenshots
 are sent through Telegram and are not uploaded as GitHub Actions artifacts.
+The dashboard's **Rehearse** action fills the appointment form and captures
+screenshots, but stops before the final CAPTCHA and never submits a booking.
+The rehearsal marks the profile STOPPED when it finishes.
 
 The dashboard links each profile to a detail page with copyable applicant data
 and a timestamped activity timeline. Activity notifications are stored with the
