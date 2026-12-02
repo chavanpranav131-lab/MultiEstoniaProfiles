@@ -1,4 +1,4 @@
-from sqlalchemy import Column, DateTime, String, func
+from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, func
 from database import Base
 
 
@@ -21,3 +21,14 @@ class Profile(Base):
     active_run_id = Column(String(100), nullable=True)
 
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class ProfileNotification(Base):
+    __tablename__ = "profile_notifications"
+    __table_args__ = {"sqlite_autoincrement": True}
+
+    id = Column(Integer, primary_key=True, index=True)
+    profile_id = Column(String, ForeignKey("profiles.id"), nullable=False, index=True)
+    event_type = Column(String(40), nullable=False)
+    message = Column(String(500), nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)

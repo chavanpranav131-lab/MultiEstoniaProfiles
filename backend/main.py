@@ -7,13 +7,16 @@ import httpx
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from database import Base, engine, get_db
-from models import Profile
+from models import Profile, ProfileNotification
 from schemas import (
     ProfileCreateUpdate,
+    ProfileNotificationResponse,
     ProfileResponse,
     RunnerProfileResponse,
     StatusUpdateRequest,
@@ -73,6 +76,16 @@ def github_headers() -> dict:
     }
 
 
+def add_notification(db: Session, profile_id: str, event_type: str, message: str):
+    db.add(
+        ProfileNotification(
+            profile_id=profile_id,
+            event_type=event_type,
+            message=message[:500],
+        )
+    )
+
+
 @app.post("/api/profiles", response_model=ProfileResponse)
 def upsert_profile(payload: ProfileCreateUpdate, db: Session = Depends(get_db)):
     profile = db.query(Profile).filter(Profile.id == payload.id).first()
@@ -100,6 +113,60 @@ def list_profiles(db: Session = Depends(get_db)):
     return db.query(Profile).order_by(Profile.id).all()
 
 
+@app.get("/api/profiles/{profile_id}", response_model=ProfileResponse)
+def get_profile(profile_id: str, db: Session = Depends(get_db)):
+    profile = db.query(Profile).filter(Profile.id == profile_id).first()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Profile not found")
+    return profile
+
+
+@app.get(
+    "/api/profiles/{profile_id}/notifications",
+    response_model=list[ProfileNotificationResponse],
+)
+def list_profile_notifications(
+    profile_id: str,
+    after_id: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+):
+    profile_exists = db.query(Profile.id).filter(Profile.id == profile_id).first()
+    if not profile_exists:
+        raise HTTPException(status_code=404, detail="Profile not found")
+    query = db.query(ProfileNotification).filter(
+        ProfileNotification.profile_id == profile_id
+    )
+    if after_id:
+        return (
+            query.filter(ProfileNotification.id > after_id)
+            .order_by(ProfileNotification.id)
+            .limit(100)
+            .all()
+        )
+    events = query.order_by(ProfileNotification.id.desc()).limit(100).all()
+    return list(reversed(events))
+
+
+@app.get("/api/notifications", response_model=list[ProfileNotificationResponse])
+def list_notifications(
+    after_id: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+):
+    return (
+        db.query(ProfileNotification)
+        .filter(ProfileNotification.id > after_id)
+        .order_by(ProfileNotification.id)
+        .limit(100)
+        .all()
+    )
+
+
+@app.get("/api/notifications/latest-id")
+def latest_notification_id(db: Session = Depends(get_db)):
+    latest_id = db.query(func.max(ProfileNotification.id)).scalar()
+    return {"id": latest_id or 0}
+
+
 @app.delete("/api/profiles/{profile_id}")
 def delete_profile(profile_id: str, db: Session = Depends(get_db)):
     profile = db.query(Profile).filter(Profile.id == profile_id).first()
@@ -111,6 +178,9 @@ def delete_profile(profile_id: str, db: Session = Depends(get_db)):
             detail="Stop the profile before deleting it",
         )
 
+    db.query(ProfileNotification).filter(
+        ProfileNotification.profile_id == profile_id
+    ).delete(synchronize_session=False)
     db.delete(profile)
     db.commit()
     return {"message": "Profile deleted", "profile_id": profile_id}
@@ -151,6 +221,22 @@ def update_profile_status(
         profile.active_run_id = payload.active_run_id
     if payload.status in ("BOOKED", "STOPPED"):
         profile.active_run_id = None
+
+    event_type = payload.event_type
+    event_message = payload.message
+    if event_type is None and payload.status == "BOOKED":
+        event_type = "BOOKED"
+        event_message = event_message or "Appointment booking confirmed."
+    elif event_type is None and payload.status == "ERROR":
+        event_type = "ERROR"
+        event_message = event_message or payload.error_message or "The runner reported an error."
+    if event_type:
+        add_notification(
+            db,
+            profile.id,
+            event_type,
+            event_message or event_type.replace("_", " ").title(),
+        )
 
     db.commit()
     db.refresh(profile)
@@ -239,6 +325,12 @@ async def start_profile_monitor(profile_id: str, db: Session = Depends(get_db)):
     db.refresh(profile)
     if profile.status == "RUNNING" and run_id:
         profile.active_run_id = run_id
+    add_notification(
+        db,
+        profile.id,
+        "BOT_STARTED",
+        "Workflow dispatched; monitoring is starting.",
+    )
     db.commit()
     db.refresh(profile)
 
@@ -259,6 +351,7 @@ async def stop_profile_monitor(profile_id: str, db: Session = Depends(get_db)):
     run_id_to_cancel = profile.active_run_id
     profile.status = "STOPPED"
     profile.active_run_id = None
+    add_notification(db, profile.id, "BOT_STOPPED", "Stop requested from the dashboard.")
     db.commit()
     db.refresh(profile)
 
@@ -283,6 +376,11 @@ async def stop_profile_monitor(profile_id: str, db: Session = Depends(get_db)):
         "status": profile.status,
         "cancel_result": cancel_result,
     }
+
+
+@app.get("/profile/{profile_id}", include_in_schema=False)
+def profile_page(profile_id: str):
+    return FileResponse(STATIC_DIR / "profile.html")
 
 
 app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="dashboard")

@@ -41,3 +41,17 @@ Runs are serialized per profile and can run concurrently across different
 profiles. Each runner checks the backend at startup and about once per minute;
 stopping a profile also prevents the self-chained run from continuing. Screenshots
 are sent through Telegram and are not uploaded as GitHub Actions artifacts.
+
+The dashboard links each profile to a detail page with copyable applicant data
+and a timestamped activity timeline. Activity notifications are stored with the
+profile and removed when that profile is deleted. The dashboard polls for new
+alerts; desktop notifications and sound are opt-in from the notification menu.
+Screenshot tiles are placeholders: image uploads remain disabled until secure
+storage is configured.
+
+The dashboard links each profile to a detail page with copyable applicant data
+and a timestamped activity timeline. Activity notifications are stored with the
+profile and removed when that profile is deleted. The dashboard polls for new
+alerts; desktop notifications and sound are opt-in from the notification menu.
+Screenshot tiles are placeholders: image uploads remain disabled until secure
+storage is configured.

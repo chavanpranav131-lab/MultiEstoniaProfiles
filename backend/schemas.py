@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
@@ -46,3 +47,25 @@ class StatusUpdateRequest(BaseModel):
     status: Literal["BOOKED", "ERROR", "RUNNING", "STOPPED"]
     active_run_id: Optional[str] = None
     error_message: Optional[str] = None
+    event_type: Optional[
+        Literal[
+            "SLOT_DETECTED",
+            "CAPTCHA_SOLVED",
+            "CAPTCHA_RETRY",
+            "BOOKED",
+            "ERROR",
+            "BOT_STARTED",
+            "BOT_STOPPED",
+        ]
+    ] = None
+    message: Optional[str] = Field(default=None, max_length=500)
+
+
+class ProfileNotificationResponse(BaseModel):
+    id: int
+    profile_id: str
+    event_type: str
+    message: str
+    created_at: datetime
+
+    model_config = {"from_attributes": True}

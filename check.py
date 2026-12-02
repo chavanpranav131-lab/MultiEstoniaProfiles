@@ -78,12 +78,14 @@ def ensure_profile_running():
     update_backend_status("RUNNING")
 
 
-def update_backend_status(status, error_message=None):
+def update_backend_status(status, error_message=None, event_type=None, message=None):
     body = {
         "id": PROFILE_ID,
         "status": status,
         "active_run_id": ACTIVE_RUN_ID,
         "error_message": error_message,
+        "event_type": event_type,
+        "message": message,
     }
     try:
         response = requests.post(
@@ -265,7 +267,17 @@ def autofill_flow(page, service_label):
         print(f"Page 1 CAPTCHA attempt {attempt}/3")
         captcha_id = solve_captcha_with_2captcha(page, f"page1_attempt_{attempt}")
         if not captcha_id:
+            update_backend_status(
+                "RUNNING",
+                event_type="CAPTCHA_RETRY",
+                message=f"Page 1 CAPTCHA solver retry ({attempt}/3).",
+            )
             continue
+        update_backend_status(
+            "RUNNING",
+            event_type="CAPTCHA_SOLVED",
+            message=f"Page 1 CAPTCHA solution received ({attempt}/3).",
+        )
 
         send_photo(page.screenshot(full_page=True), f"Page 1 filled by script (attempt {attempt}/3)")
 
@@ -284,6 +296,11 @@ def autofill_flow(page, service_label):
             break
         else:
             print(f"Page 1 CAPTCHA rejected or didn't advance (attempt {attempt}).")
+            update_backend_status(
+                "RUNNING",
+                event_type="CAPTCHA_RETRY",
+                message=f"Page 1 CAPTCHA was rejected ({attempt}/3).",
+            )
             try:
                 solver.report(captcha_id, False)
             except Exception:
@@ -295,6 +312,11 @@ def autofill_flow(page, service_label):
 
     if not success:
         notify("Auto-fill failed: Page 1 CAPTCHA rejected after 3 attempts.")
+        update_backend_status(
+            "RUNNING",
+            event_type="ERROR",
+            message="Page 1 CAPTCHA was rejected after 3 attempts.",
+        )
         return False
 
     # Page 2 -> Personal details -> Screenshot
@@ -333,7 +355,17 @@ def autofill_flow(page, service_label):
         print(f"Final CAPTCHA attempt {attempt}/3")
         captcha_id = solve_captcha_with_2captcha(page, f"final_attempt_{attempt}")
         if not captcha_id:
+            update_backend_status(
+                "RUNNING",
+                event_type="CAPTCHA_RETRY",
+                message=f"Final CAPTCHA solver retry ({attempt}/3).",
+            )
             continue
+        update_backend_status(
+            "RUNNING",
+            event_type="CAPTCHA_SOLVED",
+            message=f"Final CAPTCHA solution received ({attempt}/3).",
+        )
 
         send_photo(page.screenshot(full_page=True), f"Page 3 ready to submit with final CAPTCHA (attempt {attempt}/3)")
 
@@ -350,6 +382,11 @@ def autofill_flow(page, service_label):
             success_final = True
             break
         else:
+            update_backend_status(
+                "RUNNING",
+                event_type="CAPTCHA_RETRY",
+                message=f"Final CAPTCHA was rejected ({attempt}/3).",
+            )
             try:
                 solver.report(captcha_id, False)
             except Exception:
@@ -361,6 +398,11 @@ def autofill_flow(page, service_label):
 
     if not success_final:
         notify("Auto-fill failed: Final booking CAPTCHA rejected after 3 attempts.")
+        update_backend_status(
+            "RUNNING",
+            event_type="ERROR",
+            message="Final booking CAPTCHA was rejected after 3 attempts.",
+        )
         return False
 
     send_photo(page.screenshot(full_page=True), "CONFIRMED: Final booking confirmation page")
@@ -422,6 +464,12 @@ def main():
                 if not load_page(page):
                     load_fails += 1
                     print("site did not load, fail count", load_fails)
+                    if load_fails == 1:
+                        update_backend_status(
+                            "RUNNING",
+                            event_type="ERROR",
+                            message="Appointment site did not load after three attempts.",
+                        )
                 else:
                     load_fails = 0
                     services = get_services(page, CITY)
@@ -432,6 +480,12 @@ def main():
                         notify(f"TEST: {CITY} services right now: {services or 'none'}")
                     elif services:
                         key = tuple(sorted(services))
+                        if key != last_key:
+                            update_backend_status(
+                                "RUNNING",
+                                event_type="SLOT_DETECTED",
+                                message=f"Available services detected in {CITY}: {', '.join(services)}",
+                            )
                         if key != last_key or time.time() - last_alert > REALERT:
                             notify(f"Estonia {CITY}: booking options appeared: "
                                    + ", ".join(services) + f"\nBook now: {URL}")
@@ -456,6 +510,13 @@ def main():
                                     except requests.RequestException:
                                         raise
                                     except Exception as e:
+                                        update_backend_status(
+                                            "ERROR",
+                                            error_message=str(e),
+                                            event_type="ERROR",
+                                            message=f"Automation error: {e}",
+                                        )
+                                        LAST_PROFILE_CHECK = 0.0
                                         send_photo(page.screenshot(full_page=True), f"Auto-fill error: {e}")
                                         notify(f"Auto-fill error: {e}\nBook manually: {URL}")
                     else:

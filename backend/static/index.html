@@ -6,6 +6,7 @@
     <meta name="theme-color" content="#f5f7fb">
     <title>Profile Dashboard</title>
     <link rel="stylesheet" href="/dashboard.css">
+    <script src="/notifications.js" defer></script>
     <script src="/dashboard.js" defer></script>
   </head>
   <body>
@@ -19,6 +20,23 @@
         <button class="button button-primary" id="add-profile" type="button">
           <span aria-hidden="true">+</span> Add profile
         </button>
+        <div class="notification-wrap">
+          <button class="notification-bell" type="button" aria-label="Notifications" aria-expanded="false">
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/></svg>
+            <span class="notification-count" hidden>0</span>
+          </button>
+          <div class="notification-menu" hidden>
+            <div class="notification-menu-heading">
+              <strong>Alerts</strong>
+              <button class="text-button mark-notifications-read" type="button">Mark read</button>
+            </div>
+            <div class="notification-items"></div>
+            <div class="notification-preferences">
+              <button class="text-button enable-desktop-alerts" type="button">Enable desktop alerts</button>
+              <button class="text-button toggle-alert-sound" type="button">Turn sound on</button>
+            </div>
+          </div>
+        </div>
       </header>
 
       <section class="summary" aria-label="Profile summary">
@@ -40,6 +58,7 @@
       </section>
 
       <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+      <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
       <section id="profile-list" class="profile-grid" aria-live="polite"></section>
       <section id="empty-state" class="empty-state" hidden>
         <div class="empty-icon" aria-hidden="true">◎</div>
@@ -114,16 +133,35 @@
       </form>
     </dialog>
 
+    <dialog id="confirm-dialog" class="profile-dialog confirm-dialog">
+      <div class="confirm-content">
+        <header class="dialog-header">
+          <div>
+            <p class="eyebrow">PLEASE CONFIRM</p>
+            <h2 id="confirm-title"></h2>
+          </div>
+          <button class="icon-button" id="confirm-close" type="button" aria-label="Close dialog">×</button>
+        </header>
+        <p id="confirm-message" class="confirm-message"></p>
+        <ul id="confirm-checklist" class="confirm-checklist" hidden></ul>
+        <footer class="dialog-actions">
+          <button class="button button-secondary" id="confirm-cancel" type="button">Cancel</button>
+          <button class="button button-primary" id="confirm-accept" type="button">Confirm</button>
+        </footer>
+      </div>
+    </dialog>
+
     <template id="profile-template">
       <article class="profile-card">
         <div class="card-heading">
           <div class="avatar" aria-hidden="true"></div>
           <div class="card-title">
-            <h2 class="person-name"></h2>
+            <h2><a class="profile-link person-name"></a></h2>
             <p class="profile-id-label"></p>
           </div>
           <span class="status-badge"></span>
         </div>
+        <span class="card-alert-count" hidden></span>
         <dl class="profile-details">
           <div><dt>City</dt><dd class="profile-city"></dd></div>
           <div><dt>Application number</dt><dd class="profile-application"></dd></div>
