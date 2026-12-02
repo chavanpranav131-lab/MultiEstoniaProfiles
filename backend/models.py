@@ -1,4 +1,5 @@
 from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, func
+from sqlalchemy.orm import relationship
 from database import Base
 
 
@@ -21,6 +22,12 @@ class Profile(Base):
     active_run_id = Column(String(100), nullable=True)
 
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    screenshots = relationship(
+        "ProfileScreenshot",
+        back_populates="profile",
+        cascade="all, delete-orphan",
+        order_by="ProfileScreenshot.created_at.desc()",
+    )
 
 
 class ProfileNotification(Base):
@@ -32,3 +39,21 @@ class ProfileNotification(Base):
     event_type = Column(String(40), nullable=False)
     message = Column(String(500), nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class ProfileScreenshot(Base):
+    __tablename__ = "profile_screenshots"
+
+    id = Column(Integer, primary_key=True, index=True)
+    profile_id = Column(
+        String,
+        ForeignKey("profiles.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    stage = Column(String(40), nullable=False, default="general")
+    caption = Column(String(250), nullable=True)
+    image_url = Column(String(500), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    profile = relationship("Profile", back_populates="screenshots")

@@ -37,6 +37,20 @@ class ProfileResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class ProfileScreenshotResponse(BaseModel):
+    id: int
+    stage: str
+    caption: Optional[str] = None
+    image_url: str
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class ProfileDetailResponse(ProfileResponse):
+    screenshots: list[ProfileScreenshotResponse] = Field(default_factory=list)
+
+
 class RunnerProfileResponse(BaseModel):
     enabled: bool
     profile: Optional[ProfileResponse] = None

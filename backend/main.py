@@ -1,11 +1,16 @@
 import asyncio
 import os
+import re
+import shutil
+import time
+import uuid
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -13,9 +18,10 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from database import Base, engine, get_db
-from models import Profile, ProfileNotification
+from models import Profile, ProfileNotification, ProfileScreenshot
 from schemas import (
     ProfileCreateUpdate,
+    ProfileDetailResponse,
     ProfileNotificationResponse,
     ProfileResponse,
     RunnerProfileResponse,
@@ -29,6 +35,11 @@ Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="Visa Slot Automation Backend")
 
+UPLOAD_DIR = Path(__file__).parent / "uploads"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -37,6 +48,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 STATIC_DIR = Path(__file__).parent / "static"
+app.mount("/uploads", StaticFiles(directory=UPLOAD_DIR), name="uploads")
 
 API_SECRET = os.getenv("API_SECRET", "")
 GH_PAT = os.getenv("GH_PAT") or os.getenv("GH_TOKEN", "")
@@ -86,6 +98,16 @@ def add_notification(db: Session, profile_id: str, event_type: str, message: str
     )
 
 
+def profile_upload_dir(profile_id: str) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", profile_id):
+        raise HTTPException(status_code=400, detail="Invalid profile ID")
+    upload_dir = UPLOAD_DIR.resolve()
+    profile_dir = (upload_dir / profile_id).resolve()
+    if profile_dir.parent != upload_dir:
+        raise HTTPException(status_code=400, detail="Invalid profile upload path")
+    return profile_dir
+
+
 @app.post("/api/profiles", response_model=ProfileResponse)
 def upsert_profile(payload: ProfileCreateUpdate, db: Session = Depends(get_db)):
     profile = db.query(Profile).filter(Profile.id == payload.id).first()
@@ -113,12 +135,66 @@ def list_profiles(db: Session = Depends(get_db)):
     return db.query(Profile).order_by(Profile.id).all()
 
 
-@app.get("/api/profiles/{profile_id}", response_model=ProfileResponse)
+@app.get("/api/profiles/{profile_id}", response_model=ProfileDetailResponse)
 def get_profile(profile_id: str, db: Session = Depends(get_db)):
     profile = db.query(Profile).filter(Profile.id == profile_id).first()
     if not profile:
         raise HTTPException(status_code=404, detail="Profile not found")
     return profile
+
+
+@app.post("/api/profile/screenshot")
+async def upload_profile_screenshot(
+    profile_id: str = Form(..., max_length=100),
+    stage: str = Form(default="general", max_length=100),
+    caption: str = Form(default="", max_length=250),
+    photo: UploadFile = File(...),
+    _: None = Depends(verify_bearer_token),
+    db: Session = Depends(get_db),
+):
+    profile = db.query(Profile).filter(Profile.id == profile_id).first()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Profile not found")
+    if photo.content_type != "image/png":
+        raise HTTPException(status_code=415, detail="Only PNG screenshots are accepted")
+
+    content = await photo.read(MAX_SCREENSHOT_BYTES + 1)
+    await photo.close()
+    if len(content) > MAX_SCREENSHOT_BYTES:
+        raise HTTPException(status_code=413, detail="Screenshot exceeds the 10 MB limit")
+    if not content.startswith(PNG_SIGNATURE):
+        raise HTTPException(status_code=415, detail="Uploaded file is not a valid PNG")
+
+    safe_stage = re.sub(r"[^A-Za-z0-9_-]", "", stage)[:40] or "general"
+    profile_dir = profile_upload_dir(profile.id)
+    filename = f"{int(time.time())}_{safe_stage}_{uuid.uuid4().hex}.png"
+    file_path = profile_dir / filename
+
+    try:
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        with file_path.open("xb") as screenshot_file:
+            screenshot_file.write(content)
+
+        screenshot = ProfileScreenshot(
+            profile_id=profile.id,
+            stage=safe_stage,
+            caption=caption,
+            image_url=f"/uploads/{quote(profile.id, safe='')}/{filename}",
+        )
+        db.add(screenshot)
+        db.commit()
+        db.refresh(screenshot)
+    except Exception:
+        db.rollback()
+        if file_path.exists():
+            file_path.unlink()
+        raise
+
+    return {
+        "ok": True,
+        "id": screenshot.id,
+        "image_url": screenshot.image_url,
+    }
 
 
 @app.get(
@@ -178,11 +254,21 @@ def delete_profile(profile_id: str, db: Session = Depends(get_db)):
             detail="Stop the profile before deleting it",
         )
 
+    screenshot_dir = profile_upload_dir(profile.id)
     db.query(ProfileNotification).filter(
         ProfileNotification.profile_id == profile_id
     ).delete(synchronize_session=False)
     db.delete(profile)
     db.commit()
+    try:
+        shutil.rmtree(screenshot_dir)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="Profile was deleted, but its screenshot files could not be removed",
+        ) from exc
     return {"message": "Profile deleted", "profile_id": profile_id}
 
 

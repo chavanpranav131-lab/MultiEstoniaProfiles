@@ -8,6 +8,7 @@ __pycache__/
 *.py[cod]
 *.db
 *.sqlite*
+backend/uploads/
 
 .env
 .venv/

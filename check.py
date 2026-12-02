@@ -116,12 +116,28 @@ def notify(msg):
             telegram_failed = True
 
 
-def send_photo(data: bytes, caption: str):
+def send_photo(data: bytes, caption: str, stage: str = "general"):
     for cid in CHAT_IDS:
         try:
             requests.post(f"{API}/sendPhoto", data={"chat_id": cid, "caption": caption[:1000]}, files={"photo": ("img.png", data)}, timeout=60)
         except Exception as e:
             print("sendPhoto error:", e)
+
+    try:
+        response = requests.post(
+            f"{BACKEND_URL}/api/profile/screenshot",
+            headers=backend_headers(),
+            data={
+                "profile_id": PROFILE_ID,
+                "stage": stage,
+                "caption": caption[:250],
+            },
+            files={"photo": ("screenshot.png", data, "image/png")},
+            timeout=60,
+        )
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        print(f"Backend screenshot upload failed: {exc}")
 
 
 def get_services(page, city):
@@ -279,7 +295,11 @@ def autofill_flow(page, service_label):
             message=f"Page 1 CAPTCHA solution received ({attempt}/3).",
         )
 
-        send_photo(page.screenshot(full_page=True), f"Page 1 filled by script (attempt {attempt}/3)")
+        send_photo(
+            page.screenshot(full_page=True),
+            f"Page 1 filled by script (attempt {attempt}/3)",
+            stage="page1",
+        )
 
         ensure_profile_running()
         click_next(page, "next page")
@@ -308,6 +328,7 @@ def autofill_flow(page, service_label):
             send_photo(
                 page.screenshot(full_page=True),
                 f"Page 1 CAPTCHA rejected / page did not advance (attempt {attempt}/3). Retrying.",
+                stage="page1_retry",
             )
 
     if not success:
@@ -326,13 +347,17 @@ def autofill_flow(page, service_label):
             if not val:
                 raise RuntimeError(f"missing env value for '{key}'")
             fill_field(page, key, val)
-        send_photo(page.screenshot(full_page=True), "Page 2 filled by script (2Captcha)")
+        send_photo(
+            page.screenshot(full_page=True),
+            "Page 2 filled by script (2Captcha)",
+            stage="page2",
+        )
         ensure_profile_running()
         click_next(page, "next page")
     except (MonitoringStopped, requests.RequestException):
         raise
     except Exception as e:
-        send_photo(page.screenshot(full_page=True), f"Page 2 Error: {e}")
+        send_photo(page.screenshot(full_page=True), f"Page 2 Error: {e}", stage="error")
         raise e
 
     # Page 3 -> Date, time, note -> Screenshot -> Final CAPTCHA -> Book
@@ -342,7 +367,11 @@ def autofill_flow(page, service_label):
     if note.count() == 0:
         note = page.locator("textarea")
     note.first.fill(NOTE_TEXT[:250])
-    send_photo(page.screenshot(full_page=True), "Page 3 filled: date, time and note chosen")
+    send_photo(
+        page.screenshot(full_page=True),
+        "Page 3 filled: date, time and note chosen",
+        stage="page3",
+    )
 
     if DRY_RUN:
         notify("REHEARSAL OK: all steps worked with 2Captcha. Stopped BEFORE final CAPTCHA.")
@@ -367,7 +396,11 @@ def autofill_flow(page, service_label):
             message=f"Final CAPTCHA solution received ({attempt}/3).",
         )
 
-        send_photo(page.screenshot(full_page=True), f"Page 3 ready to submit with final CAPTCHA (attempt {attempt}/3)")
+        send_photo(
+            page.screenshot(full_page=True),
+            f"Page 3 ready to submit with final CAPTCHA (attempt {attempt}/3)",
+            stage="before_submit",
+        )
 
         ensure_profile_running()
         click_next(page, "book the appointment")
@@ -394,6 +427,7 @@ def autofill_flow(page, service_label):
             send_photo(
                 page.screenshot(full_page=True),
                 f"Final CAPTCHA rejected / submission failed (attempt {attempt}/3). Retrying.",
+                stage="final_retry",
             )
 
     if not success_final:
@@ -405,7 +439,11 @@ def autofill_flow(page, service_label):
         )
         return False
 
-    send_photo(page.screenshot(full_page=True), "CONFIRMED: Final booking confirmation page")
+    send_photo(
+        page.screenshot(full_page=True),
+        "CONFIRMED: Final booking confirmation page",
+        stage="confirmed",
+    )
     body = page.inner_text("body")[:600].replace("\n", " ")
     notify(f"Booking submitted automatically via 2Captcha! Page says: {body}")
     return True
@@ -517,7 +555,11 @@ def main():
                                             message=f"Automation error: {e}",
                                         )
                                         LAST_PROFILE_CHECK = 0.0
-                                        send_photo(page.screenshot(full_page=True), f"Auto-fill error: {e}")
+                                        send_photo(
+                                            page.screenshot(full_page=True),
+                                            f"Auto-fill error: {e}",
+                                            stage="error",
+                                        )
                                         notify(f"Auto-fill error: {e}\nBook manually: {URL}")
                     else:
                         last_key = None

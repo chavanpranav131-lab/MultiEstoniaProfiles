@@ -5,6 +5,7 @@ const timelineEmpty = document.querySelector("#timeline-empty");
 let profile;
 let latestEventId = 0;
 let confirmHandler;
+let renderedScreenshotIds = "";
 
 async function api(path, options = {}) {
   const response = await fetch(path, {
@@ -75,6 +76,7 @@ function renderProfile() {
   document.querySelector("#profile-id").textContent = profile.id;
   document.title = `${profile.first_name} ${profile.surname} · Profile`;
   setStatus(profile.status);
+  renderScreenshots();
   applicantInfo.replaceChildren();
 
   const fields = [
@@ -120,6 +122,64 @@ function renderProfile() {
 function formatTime(value) {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? "Time unavailable" : date.toLocaleString();
+}
+
+function renderScreenshots() {
+  const screenshots = profile.screenshots || [];
+  const grid = document.querySelector("#screenshot-grid");
+  const empty = document.querySelector("#screenshot-empty");
+  document.querySelector("#screenshot-count").textContent =
+    `${screenshots.length} capture${screenshots.length === 1 ? "" : "s"}`;
+  empty.hidden = screenshots.length > 0;
+
+  const ids = screenshots.map((shot) => shot.id).join(",");
+  if (ids === renderedScreenshotIds) return;
+  renderedScreenshotIds = ids;
+  grid.replaceChildren();
+
+  for (const shot of screenshots) {
+    const card = document.createElement("button");
+    card.className = "screenshot-card";
+    card.type = "button";
+    const image = document.createElement("img");
+    image.className = "screenshot-thumbnail";
+    image.src = shot.image_url;
+    image.alt = `${shot.stage} screenshot`;
+    image.loading = "lazy";
+
+    const content = document.createElement("span");
+    content.className = "screenshot-card-content";
+    const stage = document.createElement("strong");
+    stage.className = "screenshot-stage";
+    stage.textContent = shot.stage.replaceAll("_", " ");
+    const caption = document.createElement("span");
+    caption.className = "screenshot-caption";
+    caption.textContent = shot.caption || "No caption";
+    const createdAt = document.createElement("time");
+    createdAt.dateTime = shot.created_at;
+    createdAt.textContent = formatTime(shot.created_at);
+    content.append(stage, caption, createdAt);
+    card.append(image, content);
+    card.addEventListener("click", () => openScreenshot(shot));
+    grid.append(card);
+  }
+}
+
+function openScreenshot(shot) {
+  document.querySelector("#screenshot-title").textContent = shot.stage.replaceAll("_", " ");
+  document.querySelector("#screenshot-caption").textContent = shot.caption || "No caption";
+  const createdAt = document.querySelector("#screenshot-created-at");
+  createdAt.dateTime = shot.created_at;
+  createdAt.textContent = formatTime(shot.created_at);
+
+  const image = document.querySelector("#screenshot-preview-image");
+  image.src = shot.image_url;
+  image.alt = `${shot.stage} screenshot`;
+
+  const download = document.querySelector("#screenshot-download");
+  download.href = shot.image_url;
+  download.download = shot.image_url.split("/").pop() || "screenshot.png";
+  document.querySelector("#screenshot-dialog").showModal();
 }
 
 function addTimelineEvent(event) {
@@ -229,14 +289,6 @@ document.querySelector("#confirm-dialog").addEventListener("cancel", () => {
     confirmHandler(false);
     confirmHandler = null;
   }
-});
-document.querySelectorAll(".screenshot-placeholder").forEach((tile) => {
-  tile.addEventListener("click", () => {
-    document.querySelector("#screenshot-title").textContent = tile.dataset.stage;
-    document.querySelector("#screenshot-message").textContent =
-      "No screenshot is stored for this stage. Images are sent privately through Telegram; secure dashboard storage is planned for Phase 4.";
-    document.querySelector("#screenshot-dialog").showModal();
-  });
 });
 document.querySelector("#close-screenshot").addEventListener("click", () => {
   document.querySelector("#screenshot-dialog").close();

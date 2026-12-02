@@ -78,15 +78,11 @@
               <p class="eyebrow">PRIVATE CAPTURES</p>
               <h2>Screenshots</h2>
             </div>
-            <span class="placeholder-label">Coming in Phase 4</span>
+            <span class="placeholder-label" id="screenshot-count">0 captures</span>
           </div>
-          <p class="gallery-notice">Screenshots are currently sent privately via Telegram and are not stored in GitHub artifacts.</p>
-          <div class="screenshot-grid">
-            <button class="screenshot-placeholder" data-stage="Page 1 filled" type="button"><span aria-hidden="true">▧</span><strong>Page 1 filled</strong><small>Waiting for secure image storage</small></button>
-            <button class="screenshot-placeholder" data-stage="Page 2 filled" type="button"><span aria-hidden="true">▧</span><strong>Page 2 filled</strong><small>Waiting for secure image storage</small></button>
-            <button class="screenshot-placeholder" data-stage="Page 3 slot selected" type="button"><span aria-hidden="true">▧</span><strong>Page 3 slot selected</strong><small>Waiting for secure image storage</small></button>
-            <button class="screenshot-placeholder" data-stage="Final confirmation" type="button"><span aria-hidden="true">▧</span><strong>Final confirmation</strong><small>Waiting for secure image storage</small></button>
-          </div>
+          <p class="gallery-notice">Runner screenshots are stored by this backend. Keep the dashboard and image URLs on a trusted private network.</p>
+          <div id="screenshot-grid" class="screenshot-grid"></div>
+          <p id="screenshot-empty" class="timeline-empty">No screenshots have been saved for this profile yet.</p>
         </section>
       </div>
     </main>
@@ -100,8 +96,12 @@
           </div>
           <button class="icon-button" id="close-screenshot" type="button" aria-label="Close preview">×</button>
         </header>
-        <div class="screenshot-lightbox-placeholder" aria-hidden="true">▧</div>
-        <p id="screenshot-message" class="confirm-message"></p>
+        <img id="screenshot-preview-image" class="screenshot-preview-image" alt="">
+        <p id="screenshot-caption" class="confirm-message"></p>
+        <time id="screenshot-created-at" class="screenshot-created-at"></time>
+        <footer class="dialog-actions">
+          <a id="screenshot-download" class="button button-secondary" href="#" download>Download image</a>
+        </footer>
       </div>
     </dialog>
 

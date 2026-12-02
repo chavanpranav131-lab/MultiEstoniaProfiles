@@ -46,12 +46,9 @@ The dashboard links each profile to a detail page with copyable applicant data
 and a timestamped activity timeline. Activity notifications are stored with the
 profile and removed when that profile is deleted. The dashboard polls for new
 alerts; desktop notifications and sound are opt-in from the notification menu.
-Screenshot tiles are placeholders: image uploads remain disabled until secure
-storage is configured.
-
-The dashboard links each profile to a detail page with copyable applicant data
-and a timestamped activity timeline. Activity notifications are stored with the
-profile and removed when that profile is deleted. The dashboard polls for new
-alerts; desktop notifications and sound are opt-in from the notification menu.
-Screenshot tiles are placeholders: image uploads remain disabled until secure
-storage is configured.
+Runner screenshots are stored under `backend/uploads/<profile_id>/`, with
+metadata in the `profile_screenshots` database table, and displayed on the
+profile detail page. Uploads require the runner's `API_SECRET`; the `/uploads`
+image URLs themselves are not authenticated, so keep them behind the same
+trusted private network or authenticated proxy as the dashboard. Add a persistent
+disk mounted at `backend/uploads` when deploying on a host with ephemeral storage.
