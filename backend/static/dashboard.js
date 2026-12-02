@@ -95,14 +95,11 @@ function renderProfiles() {
 
     card.querySelector('[data-action="start"]').disabled =
       profile.status === "RUNNING" || profile.status === "BOOKED" || Boolean(profile.active_run_id);
-    card.querySelector('[data-action="rehearsal"]').disabled =
-      profile.status === "RUNNING" || profile.status === "BOOKED" || Boolean(profile.active_run_id);
     card.querySelector('[data-action="stop"]').disabled =
       profile.status !== "RUNNING" && !profile.active_run_id;
     card.querySelector('[data-action="delete"]').disabled =
       profile.status === "RUNNING" || Boolean(profile.active_run_id);
     card.querySelector('[data-action="start"]').addEventListener("click", () => startProfile(profile));
-    card.querySelector('[data-action="rehearsal"]').addEventListener("click", () => startProfile(profile, true));
     card.querySelector('[data-action="stop"]').addEventListener("click", () => runAction(profile, "stop"));
     card.querySelector('[data-action="edit"]').addEventListener("click", () => openDialog(profile));
     card.querySelector('[data-action="delete"]').addEventListener("click", () => deleteProfile(profile));
@@ -184,35 +181,26 @@ async function saveProfile(event) {
   }
 }
 
-async function startProfile(profile, rehearsal = false) {
+async function startProfile(profile) {
   const confirmed = await confirmAction({
-    title: rehearsal
-      ? `Run a rehearsal for ${profile.first_name} ${profile.surname}?`
-      : `Start live monitoring for ${profile.first_name} ${profile.surname}?`,
-    message: rehearsal
-      ? "This sends this profile's details to the appointment site and captures screenshots, then stops before the final CAPTCHA. It will not submit a booking."
-      : "This dispatches a live workflow. Please verify the profile details before continuing.",
+    title: `Start live monitoring for ${profile.first_name} ${profile.surname}?`,
+    message: "This dispatches a live workflow. Please verify the profile details before continuing.",
     checklist: [
       ["Embassy / city", profile.city],
       ["Application number", profile.visa_app_no],
       ["Note text", profile.note_text],
     ],
-    acceptText: rehearsal ? "Start rehearsal" : "Start live monitoring",
+    acceptText: "Start live monitoring",
   });
-  if (confirmed) await runAction(profile, "start", rehearsal);
+  if (confirmed) await runAction(profile, "start");
 }
 
-async function runAction(profile, action, rehearsal = false) {
+async function runAction(profile, action) {
   const verb = action === "start" ? "start" : "stop";
-  const suffix = rehearsal ? "?rehearsal=true" : "";
-  const path = `/api/${verb}/${encodeURIComponent(profile.id)}${suffix}`;
+  const path = `/api/${verb}/${encodeURIComponent(profile.id)}`;
   try {
     await api(path, { method: "POST" });
-    const message = rehearsal
-      ? "Rehearsal started."
-      : action === "start"
-        ? "Bot started."
-        : "Bot stop requested.";
+    const message = action === "start" ? "Bot started." : "Bot stop requested.";
     showToast(message);
     await refreshProfiles();
   } catch (error) {
