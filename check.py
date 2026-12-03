@@ -1,5 +1,5 @@
 """
-Estonian MFA booking monitor - v7.0 (Live Multi-Profile Production)
+Estonian MFA booking monitor - v7.1 (Live Multi-Profile Production + Multi-Month Calendar Scan)
 """
 import os, re, sys, time, requests
 from twocaptcha import TwoCaptcha
@@ -264,7 +264,7 @@ def click_next(page, name_pat="next page|book the appointment"):
     page.wait_for_timeout(1500)
 
 
-def pick_first_slot(page):
+def pick_first_slot(page, max_forward_months=4):
     day_selectors = [
         ".flatpickr-day:not(.flatpickr-disabled):not(.prevMonthDay):not(.nextMonthDay)",
         "td[data-handler='selectDay']:not(.ui-state-disabled)",
@@ -272,13 +272,43 @@ def pick_first_slot(page):
         ".datepicker-days td.day:not(.disabled):not(.old):not(.new)",
         "td.available, td.enabled, .day.available",
     ]
-    for s in day_selectors:
-        days = page.locator(s)
-        if days.count():
-            days.first.click()
+    next_month_selectors = [
+        ".flatpickr-next-month:not(.flatpickr-disabled)",
+        ".ui-datepicker-next:not(.ui-state-disabled)",
+        ".datepicker-days th.next:not(.disabled)",
+        "span.flatpickr-next-month",
+        "xpath=//div[contains(@class,'flatpickr-months') or contains(@class,'datepicker')]//*[normalize-space(text())='>']",
+    ]
+
+    found_day = False
+    for month_offset in range(max_forward_months + 1):
+        for s in day_selectors:
+            days = page.locator(s)
+            if days.count() > 0:
+                print(f"Found selectable date at month offset +{month_offset}")
+                days.first.click()
+                found_day = True
+                break
+        if found_day:
             break
-    else:
-        raise RuntimeError("no selectable calendar day found")
+
+        if month_offset < max_forward_months:
+            clicked_next = False
+            for ns in next_month_selectors:
+                nxt = page.locator(ns)
+                if nxt.count() > 0 and nxt.first.is_visible():
+                    print(f"No dates in current month view (offset +{month_offset}); advancing to next month...")
+                    nxt.first.click()
+                    page.wait_for_timeout(800)
+                    clicked_next = True
+                    break
+            if not clicked_next:
+                print("Next-month navigation button not found or disabled.")
+                break
+
+    if not found_day:
+        raise RuntimeError(f"No selectable calendar dates were available across the next {max_forward_months} months.")
+
     page.wait_for_timeout(1500)
     times = page.locator("input[type=checkbox]:not([disabled]):not(:checked)")
     if times.count() == 0:
@@ -375,7 +405,7 @@ def autofill_flow(page, service_label):
 
     # Page 3 -> Date, time, note -> Screenshot -> Final CAPTCHA -> Book
     ensure_profile_running()
-    pick_first_slot(page)
+    pick_first_slot(page, max_forward_months=4)
     note = page.get_by_label(re.compile("specifying information", re.I))
     if note.count() == 0:
         note = page.locator("textarea")
