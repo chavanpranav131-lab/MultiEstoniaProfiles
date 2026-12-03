@@ -1,5 +1,5 @@
 """
-Estonian MFA booking monitor - v8.1 (Clean Normal Image CAPTCHA, Staggered Sprint, Zero-Portal-Hit Follower Standby, Auto-Context Reset)
+Estonian MFA booking monitor - v8.2 (v6.2 CAPTCHA Solver Restored, Staggered Sprint, Zero-Portal-Hit Follower Standby, Auto-Context Reset)
 """
 import os, re, sys, threading, time, requests
 from twocaptcha import TwoCaptcha
@@ -25,8 +25,7 @@ API = f"https://api.telegram.org/bot{TOKEN}"
 OUT = "debug"
 os.makedirs(OUT, exist_ok=True)
 
-# Fast 2-second polling on 2Captcha results
-solver = TwoCaptcha(TWOCAPTCHA_API_KEY, pollingInterval=2)
+solver = TwoCaptcha(TWOCAPTCHA_API_KEY)
 
 PROFILE = {}
 LAST_PROFILE_CHECK = 0.0
@@ -270,7 +269,6 @@ def create_fast_context(browser):
     page = context.new_page()
 
     def handle_route(route):
-        # Never block image requests so CAPTCHA PNGs always load cleanly
         if route.request.resource_type in ("font", "media"):
             route.abort()
         else:
@@ -356,26 +354,29 @@ def captcha_image(page):
 
 def solve_captcha_with_2captcha(page, stage):
     try:
+        page.wait_for_timeout(1000)
         img_el = captcha_image(page)
-        img_el.wait_for(state="visible", timeout=8000)
-
         captcha_path = f"{OUT}/captcha_{PROFILE_ID}_{stage}.png"
         img_el.screenshot(path=captcha_path)
 
-        # Normal Image CAPTCHA — no length, case, or extra constraints
-        if hasattr(solver, "normal"):
-            result = solver.normal(captcha_path)
-        else:
-            result = solver.solve(file=captcha_path)
-
+        result = solver.normal(captcha_path, caseSensitive=1)
         captcha_text = result.get("code", "").strip()
         captcha_id = result.get("captchaId")
 
         print(f"[{stage}] 2Captcha solved text: '{captcha_text}' (ID: {captcha_id})")
 
-        if captcha_text:
+        if len(captcha_text) >= 3:
             captcha_input(page).fill(captcha_text)
             return captcha_id
+        else:
+            if captcha_id:
+                try:
+                    solver.report(captcha_id, False)
+                except Exception:
+                    pass
+            refresh_btn = page.get_by_role("button", name=re.compile("Uuenda|refresh|reload", re.I))
+            if refresh_btn.count() > 0:
+                refresh_btn.first.click()
     except Exception as e:
         print(f"2Captcha error on {stage}: {e}")
     return None
@@ -384,7 +385,7 @@ def solve_captcha_with_2captcha(page, stage):
 def click_next(page, name_pat="next page|book the appointment"):
     page.get_by_role("button", name=re.compile(name_pat, re.I)).first.click()
     page.wait_for_load_state("domcontentloaded")
-    page.wait_for_timeout(600)
+    page.wait_for_timeout(1500)
 
 
 def is_page3_ready(page):
@@ -446,11 +447,8 @@ def pick_first_slot(page, max_forward_months=3):
             f"No selectable calendar dates were available across the current + next {max_forward_months} months."
         )
 
+    page.wait_for_timeout(1500)
     times = page.locator("input[type=checkbox]:not([disabled]):not(:checked)")
-    try:
-        times.first.wait_for(state="visible", timeout=3000)
-    except Exception:
-        pass
     if times.count() == 0:
         raise NoDatesAvailable("Date selected, but no free time slots were available.")
     times.first.check()
@@ -537,6 +535,7 @@ def autofill_flow(page, service_label, deadline=None):
 
         ensure_profile_running()
         click_next(page, "next page")
+        page.wait_for_timeout(2000)
 
         is_page2 = page.locator("input[type='text'], input[type='email'], input[type='tel'], input:not([type])").count() >= 3
         if is_page2:
@@ -562,7 +561,6 @@ def autofill_flow(page, service_label, deadline=None):
                 f"Page 1 CAPTCHA rejected / page did not advance (attempt {attempt}/3). Retrying.",
                 stage="page1_retry",
             )
-            # Re-ensure service selection if the form reset on code mismatch
             try:
                 if page.locator("#broneering_toiming").count() > 0:
                     page.locator("#broneering_toiming").select_option(label=service_label)
@@ -638,7 +636,7 @@ def autofill_flow(page, service_label, deadline=None):
 
         ensure_profile_running()
         click_next(page, "book the appointment")
-        page.wait_for_timeout(1200)
+        page.wait_for_timeout(2000)
 
         body_text = page.inner_text("body").lower()
         has_confirmation = any(w in body_text for w in ("booked", "confirmation", "success"))
