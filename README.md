@@ -60,13 +60,20 @@ profile state every 10 seconds. Smart alerts can be filtered by event type and
 quiet hours; browser desktop alerts and sound are opt-in. Availability checks
 are recorded roughly once per minute while each runner is active and shown as a
 daily history chart.
-Runner screenshots are stored under `backend/uploads/<profile_id>/`, with
+Runner screenshots are stored under `<UPLOAD_DIR>/<profile_id>/`, with
 metadata in the `profile_screenshots` database table, and displayed on the
 profile detail page. The screenshot upload endpoint uses the runner's
 `API_SECRET`; viewing screenshot files also requires a signed-in dashboard
 session. One-click profile reports download a private PDF with applicant,
-run-replay, and recent availability data. Add persistent storage mounted at
-`backend/uploads` when deploying on a host with ephemeral storage.
+run-replay, recent availability data, and saved screenshots. Locally,
+`UPLOAD_DIR` defaults to `backend/uploads`. On Render, local files disappear
+when an instance is replaced unless a persistent disk is mounted. Create/attach
+a persistent disk to the web service (for example, mounted at `/var/data`) and
+set the service environment variable `UPLOAD_DIR=/var/data/uploads`, then
+redeploy. The directory is created automatically inside that mounted disk.
+Existing image records whose files were already lost cannot be restored by a
+redeploy; those screenshots must be captured/uploaded again after persistent
+storage is configured.
 
 The login protects dashboard APIs and private screenshots, but a production
 deployment must still use HTTPS, keep credentials private, and restrict access

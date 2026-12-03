@@ -67,7 +67,10 @@ app = FastAPI(
     openapi_url=None,
 )
 
-UPLOAD_DIR = Path(__file__).parent / "uploads"
+UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", Path(__file__).parent / "uploads"))
+if not UPLOAD_DIR.is_absolute():
+    UPLOAD_DIR = Path(__file__).parent / UPLOAD_DIR
+UPLOAD_DIR = UPLOAD_DIR.resolve()
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"

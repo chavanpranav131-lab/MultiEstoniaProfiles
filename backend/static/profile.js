@@ -172,6 +172,13 @@ function renderScreenshots() {
     image.src = shot.image_url;
     image.alt = `${shot.stage} screenshot`;
     image.loading = "lazy";
+    image.addEventListener("error", () => {
+      image.hidden = true;
+      const unavailable = document.createElement("span");
+      unavailable.className = "screenshot-unavailable";
+      unavailable.textContent = "Image unavailable. Check persistent upload storage.";
+      preview.prepend(unavailable);
+    }, { once: true });
 
     const content = document.createElement("span");
     content.className = "screenshot-card-content";
@@ -209,6 +216,12 @@ function openScreenshot(shot) {
   createdAt.textContent = formatTime(shot.created_at);
 
   const image = document.querySelector("#screenshot-preview-image");
+  image.hidden = false;
+  document.querySelector("#screenshot-image-error").hidden = true;
+  image.onerror = () => {
+    image.hidden = true;
+    document.querySelector("#screenshot-image-error").hidden = false;
+  };
   image.src = shot.image_url;
   image.alt = `${shot.stage} screenshot`;
 
