@@ -1,5 +1,5 @@
 """
-Estonian MFA booking monitor - v7.1 (Live Multi-Profile Production + Multi-Month Calendar Scan)
+Estonian MFA booking monitor - v7.2 (Current + Next 3 Months Scan & Continuous Retry Until Dates Open)
 """
 import os, re, sys, time, requests
 from twocaptcha import TwoCaptcha
@@ -33,6 +33,10 @@ telegram_failed = False
 
 
 class MonitoringStopped(Exception):
+    pass
+
+
+class NoDatesAvailable(Exception):
     pass
 
 
@@ -264,7 +268,7 @@ def click_next(page, name_pat="next page|book the appointment"):
     page.wait_for_timeout(1500)
 
 
-def pick_first_slot(page, max_forward_months=4):
+def pick_first_slot(page, max_forward_months=3):
     day_selectors = [
         ".flatpickr-day:not(.flatpickr-disabled):not(.prevMonthDay):not(.nextMonthDay)",
         "td[data-handler='selectDay']:not(.ui-state-disabled)",
@@ -307,12 +311,14 @@ def pick_first_slot(page, max_forward_months=4):
                 break
 
     if not found_day:
-        raise RuntimeError(f"No selectable calendar dates were available across the next {max_forward_months} months.")
+        raise NoDatesAvailable(
+            f"No selectable calendar dates were available across the current + next {max_forward_months} months."
+        )
 
     page.wait_for_timeout(1500)
     times = page.locator("input[type=checkbox]:not([disabled]):not(:checked)")
     if times.count() == 0:
-        raise RuntimeError("no free time boxes found")
+        raise NoDatesAvailable("Date selected, but no free time slots were available.")
     times.first.check()
 
 
@@ -405,7 +411,7 @@ def autofill_flow(page, service_label):
 
     # Page 3 -> Date, time, note -> Screenshot -> Final CAPTCHA -> Book
     ensure_profile_running()
-    pick_first_slot(page, max_forward_months=4)
+    pick_first_slot(page, max_forward_months=3)
     note = page.get_by_label(re.compile("specifying information", re.I))
     if note.count() == 0:
         note = page.locator("textarea")
@@ -529,6 +535,7 @@ def main():
 
     start = time.time()
     last_availability_report = 0.0
+    last_no_dates_notice = 0.0
     last_key, last_alert, load_fails, booked = None, 0.0, 0, False
 
     with sync_playwright() as p:
@@ -579,38 +586,51 @@ def main():
                             notify(f"Estonia {CITY}: booking options appeared: "
                                    + ", ".join(services) + f"\nBook now: {URL}")
                             last_key, last_alert = key, time.time()
-                            if AUTOFILL:
-                                match = next((s for s in services
-                                              if SERVICE_MATCH.lower() in s.lower()), None)
-                                if not match:
-                                    notify(f"Slots exist but none match '{SERVICE_MATCH}'.")
-                                else:
-                                    try:
-                                        if autofill_flow(page, match):
-                                            booked = True
-                                            with open(f"{OUT}/booked.flag", "w", encoding="utf-8") as flag:
-                                                flag.write("1")
-                                            update_backend_status("BOOKED")
-                                        else:
-                                            notify("Auto-fill stopped (2Captcha failed). Book manually.")
-                                    except MonitoringStopped:
-                                        raise
-                                    except requests.RequestException:
-                                        raise
-                                    except Exception as e:
+
+                        if AUTOFILL:
+                            match = next((s for s in services
+                                          if SERVICE_MATCH.lower() in s.lower()), None)
+                            if not match:
+                                if time.time() - last_no_dates_notice > REALERT:
+                                    notify(f"Slots exist in {CITY} but none match '{SERVICE_MATCH}'.")
+                                    last_no_dates_notice = time.time()
+                            else:
+                                try:
+                                    if autofill_flow(page, match):
+                                        booked = True
+                                        with open(f"{OUT}/booked.flag", "w", encoding="utf-8") as flag:
+                                            flag.write("1")
+                                        update_backend_status("BOOKED")
+                                    else:
+                                        notify("Auto-fill stopped (2Captcha failed). Continuing to monitor...")
+                                except NoDatesAvailable as nda:
+                                    print(f"[{stamp}] {nda} Continuing continuous loop...")
+                                    if time.time() - last_no_dates_notice > REALERT:
                                         update_backend_status(
-                                            "ERROR",
-                                            error_message=str(e),
-                                            event_type="ERROR",
-                                            message=f"Automation error: {e}",
+                                            "RUNNING",
+                                            event_type="NO_DATES_YET",
+                                            message=f"{nda} Bot remains RUNNING and checking continuously.",
                                         )
-                                        LAST_PROFILE_CHECK = 0.0
-                                        send_photo(
-                                            page.screenshot(full_page=True),
-                                            f"Auto-fill error: {e}",
-                                            stage="error",
-                                        )
-                                        notify(f"Auto-fill error: {e}\nBook manually: {URL}")
+                                        notify(f"Estonia {CITY}: {nda} Continuing continuous monitoring...")
+                                        last_no_dates_notice = time.time()
+                                except MonitoringStopped:
+                                    raise
+                                except requests.RequestException:
+                                    raise
+                                except Exception as e:
+                                    update_backend_status(
+                                        "ERROR",
+                                        error_message=str(e),
+                                        event_type="ERROR",
+                                        message=f"Automation error: {e}",
+                                    )
+                                    LAST_PROFILE_CHECK = 0.0
+                                    send_photo(
+                                        page.screenshot(full_page=True),
+                                        f"Auto-fill error: {e}",
+                                        stage="error",
+                                    )
+                                    notify(f"Auto-fill error: {e}\nBook manually: {URL}")
                     else:
                         last_key = None
             except MonitoringStopped as e:
