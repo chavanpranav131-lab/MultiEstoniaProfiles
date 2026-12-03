@@ -29,6 +29,8 @@ solver = TwoCaptcha(TWOCAPTCHA_API_KEY)
 
 PROFILE = {}
 LAST_PROFILE_CHECK = 0.0
+ROLE = "MASTER"
+DATES_OPEN = False
 telegram_failed = False
 
 
@@ -41,6 +43,10 @@ class NoDatesAvailable(Exception):
 
 
 class SessionExpired(Exception):
+    pass
+
+
+class FollowerStandby(Exception):
     pass
 
 
@@ -62,7 +68,9 @@ def load_backend_profile():
     if not payload.get("enabled") or not profile or profile.get("status") != "RUNNING":
         return False
 
-    global CITY, SERVICE_MATCH, NOTE_TEXT
+    global CITY, SERVICE_MATCH, NOTE_TEXT, ROLE, DATES_OPEN
+    ROLE = payload.get("role", "MASTER")
+    DATES_OPEN = bool(payload.get("dates_open", False))
     CITY = profile.get("city") or CITY
     SERVICE_MATCH = profile.get("service_match") or SERVICE_MATCH
     NOTE_TEXT = profile.get("note_text") or NOTE_TEXT
@@ -83,6 +91,75 @@ def ensure_profile_running():
         raise MonitoringStopped(f"Profile {PROFILE_ID} is no longer RUNNING.")
     LAST_PROFILE_CHECK = time.monotonic()
     update_backend_status("RUNNING")
+
+
+def check_city_signal():
+    global DATES_OPEN, ROLE
+    try:
+        response = requests.get(
+            f"{BACKEND_URL}/api/city/status",
+            headers=backend_headers(),
+            params={
+                "city": CITY,
+                "service_match": SERVICE_MATCH,
+                "profile_id": PROFILE_ID,
+            },
+            timeout=10,
+        )
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        if (
+            isinstance(exc, requests.HTTPError)
+            and exc.response is not None
+            and exc.response.status_code == 409
+        ):
+            raise MonitoringStopped(f"Profile {PROFILE_ID} is no longer RUNNING.") from exc
+        print(f"Could not check city watcher status: {exc}")
+        ROLE = "FOLLOWER"
+        DATES_OPEN = False
+        return
+
+    data = response.json()
+    DATES_OPEN = bool(data.get("dates_open", False))
+    ROLE = data.get("role", ROLE)
+
+
+def report_empty_page3():
+    try:
+        response = requests.post(
+            f"{BACKEND_URL}/api/city/empty-confirmed",
+            headers=backend_headers(),
+            json={
+                "city": CITY,
+                "service_match": SERVICE_MATCH,
+                "profile_id": PROFILE_ID,
+            },
+            timeout=10,
+        )
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        print(f"Could not report empty Page 3: {exc}")
+
+
+def broadcast_dates_open():
+    try:
+        response = requests.post(
+            f"{BACKEND_URL}/api/city/dates-open",
+            headers=backend_headers(),
+            json={
+                "city": CITY,
+                "service_match": SERVICE_MATCH,
+                "profile_id": PROFILE_ID,
+            },
+            timeout=10,
+        )
+        response.raise_for_status()
+        print(
+            f"[{time.strftime('%H:%M:%S')}] Broadcast dates-open signal "
+            f"for {CITY} / {SERVICE_MATCH}."
+        )
+    except requests.RequestException as exc:
+        print(f"Could not broadcast available dates: {exc}")
 
 
 def update_backend_status(
@@ -306,6 +383,7 @@ def pick_first_slot(page, max_forward_months=3):
             if days.count() > 0:
                 print(f"Found selectable date at month offset +{month_offset}")
                 days.first.click()
+                broadcast_dates_open()
                 found_day = True
                 break
         if found_day:
@@ -339,6 +417,7 @@ def pick_first_slot(page, max_forward_months=3):
 
 def wait_for_dates_on_page3(page, deadline=None):
     last_page3_notice = 0.0
+    reported_empty = False
     while True:
         ensure_profile_running()
 
@@ -352,6 +431,14 @@ def wait_for_dates_on_page3(page, deadline=None):
             pick_first_slot(page, max_forward_months=3)
             return
         except NoDatesAvailable as no_dates:
+            if not reported_empty:
+                report_empty_page3()
+                check_city_signal()
+                reported_empty = True
+                if ROLE == "FOLLOWER" and not DATES_OPEN:
+                    raise FollowerStandby(
+                        "Another runner is monitoring Page 3; switching to Page 1 standby."
+                    )
             if deadline is not None and time.time() >= deadline:
                 raise NoDatesAvailable(
                     f"{no_dates} Workflow window ended; the next run will check again."
@@ -577,7 +664,7 @@ def load_page(page):
 
 
 def main():
-    global LAST_PROFILE_CHECK
+    global DATES_OPEN, LAST_PROFILE_CHECK, ROLE
     try:
         profile_running = load_backend_profile()
     except requests.RequestException:
@@ -603,6 +690,7 @@ def main():
     start = time.time()
     last_availability_report = 0.0
     last_no_dates_notice = 0.0
+    last_follower_notice = 0.0
     last_key, last_alert, load_fails, booked = None, 0.0, 0, False
 
     with sync_playwright() as p:
@@ -611,6 +699,7 @@ def main():
 
         while True:
             t0 = time.time()
+            follower_standby = False
             try:
                 ensure_profile_running()
                 if not load_page(page):
@@ -627,6 +716,9 @@ def main():
                     services = get_services(page, CITY)
                     stamp = time.strftime("%H:%M:%S")
                     print(f"[{stamp}] {CITY} services:", services)
+                    if AUTOFILL and not TEST_MODE:
+                        check_city_signal()
+                        follower_standby = ROLE == "FOLLOWER" and not DATES_OPEN
                     if (
                         services is not None
                         and time.monotonic() - last_availability_report >= 60
@@ -661,6 +753,14 @@ def main():
                                 if time.time() - last_no_dates_notice > REALERT:
                                     notify(f"Slots exist in {CITY} but none match '{SERVICE_MATCH}'.")
                                     last_no_dates_notice = time.time()
+                            elif ROLE == "FOLLOWER" and not DATES_OPEN:
+                                follower_standby = True
+                                if time.time() - last_follower_notice >= 60:
+                                    print(
+                                        f"[{stamp}] Standby as FOLLOWER for "
+                                        f"{CITY} / {SERVICE_MATCH}; waiting for the master signal."
+                                    )
+                                    last_follower_notice = time.time()
                             else:
                                 try:
                                     if autofill_flow(
@@ -681,7 +781,10 @@ def main():
                                         event_type="SESSION_EXPIRED",
                                         message=str(se),
                                     )
-                                    continue
+                                except FollowerStandby as standby:
+                                    print(f"[{stamp}] {standby}")
+                                    ROLE = "FOLLOWER"
+                                    follower_standby = not DATES_OPEN
                                 except NoDatesAvailable as nda:
                                     print(f"[{stamp}] {nda} Continuing continuous loop...")
                                     if time.time() - last_no_dates_notice > REALERT:
@@ -729,7 +832,8 @@ def main():
                 break
             if time.time() - start + INTERVAL > LOOP_SECONDS:
                 break
-            time.sleep(max(1.0, INTERVAL - (time.time() - t0)))
+            wait_interval = 2.0 if follower_standby else INTERVAL
+            time.sleep(max(1.0, wait_interval - (time.time() - t0)))
 
         browser.close()
 
