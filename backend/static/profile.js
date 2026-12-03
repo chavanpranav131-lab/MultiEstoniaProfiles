@@ -2,6 +2,8 @@ const profileId = decodeURIComponent(window.location.pathname.split("/").filter(
 const applicantInfo = document.querySelector("#applicant-info");
 const timeline = document.querySelector("#activity-timeline");
 const timelineEmpty = document.querySelector("#timeline-empty");
+const timelineFilter = document.querySelector("#timeline-filter");
+const timelineCount = document.querySelector("#timeline-count");
 let profile;
 let latestEventId = 0;
 let confirmHandler;
@@ -248,9 +250,43 @@ async function deleteScreenshot(shot) {
   }
 }
 
+function timelineCategory(eventType) {
+  if (["CAPTCHA_SOLVED", "CAPTCHA_RETRY"].includes(eventType)) return "captcha";
+  if (["SLOT_DETECTED", "NO_DATES_YET"].includes(eventType)) return "availability";
+  if (eventType === "BOOKED") return "booking";
+  if (["ERROR", "SESSION_EXPIRED"].includes(eventType)) return "errors";
+  if (["BOT_STARTED", "BOT_STOPPED", "RUNNING", "STOPPED"].includes(eventType)) {
+    return "runner";
+  }
+  return "other";
+}
+
+function applyTimelineFilter() {
+  const filter = timelineFilter.value;
+  const items = [...timeline.querySelectorAll(".activity-item")];
+  let visibleCount = 0;
+
+  for (const item of items) {
+    const visible = filter === "all" || item.dataset.eventCategory === filter;
+    item.hidden = !visible;
+    if (visible) visibleCount += 1;
+  }
+
+  const totalCount = items.length;
+  timelineCount.textContent = `Showing ${visibleCount} of ${totalCount} events`;
+  if (totalCount === 0) {
+    timelineEmpty.textContent = "No activity yet. Events will appear here as the runner reports them.";
+  } else if (visibleCount === 0) {
+    const selectedLabel = timelineFilter.selectedOptions[0].textContent;
+    timelineEmpty.textContent = `${selectedLabel} has no matching events in the latest activity.`;
+  }
+  timelineEmpty.hidden = visibleCount > 0;
+}
+
 function addTimelineEvent(event) {
   const item = document.createElement("li");
   item.className = "activity-item";
+  item.dataset.eventCategory = timelineCategory(event.event_type);
   const dot = document.createElement("span");
   dot.className = `activity-dot event-${event.event_type.toLowerCase()}`;
   dot.setAttribute("aria-hidden", "true");
@@ -271,7 +307,6 @@ function addTimelineEvent(event) {
   body.append(heading, message, time);
   item.append(dot, body);
   timeline.prepend(item);
-  timelineEmpty.hidden = true;
 }
 
 async function refreshProfile() {
@@ -295,6 +330,7 @@ async function refreshTimeline() {
       latestEventId = Math.max(latestEventId, event.id);
       addTimelineEvent(event);
     }
+    applyTimelineFilter();
     if (window.profileNotifications.getUnreadCount(profileId)) {
       window.profileNotifications.markProfileRead(profileId);
     }
@@ -539,6 +575,7 @@ document.querySelector("#confirm-dialog").addEventListener("cancel", () => {
     confirmHandler = null;
   }
 });
+timelineFilter.addEventListener("change", applyTimelineFilter);
 document.querySelector("#run-selector").addEventListener("change", renderSelectedRun);
 document.querySelector("#replay-position").addEventListener("input", (event) => {
   stopReplay();
