@@ -83,6 +83,7 @@ class StatusUpdateRequest(BaseModel):
     event_type: Optional[
         Literal[
             "SLOT_DETECTED",
+            "NO_DATES_YET",
             "CAPTCHA_SOLVED",
             "CAPTCHA_RETRY",
             "BOOKED",

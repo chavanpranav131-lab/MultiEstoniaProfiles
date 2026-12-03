@@ -3,7 +3,7 @@ Estonian MFA booking monitor - v7.2 (Current + Next 3 Months Scan & Continuous R
 """
 import os, re, sys, time, requests
 from twocaptcha import TwoCaptcha
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_playwright
 
 TOKEN = os.environ["TG_TOKEN"]
 CHAT_IDS = [c.strip() for c in os.environ["TG_CHAT_ID"].split(",") if c.strip()]
@@ -322,7 +322,46 @@ def pick_first_slot(page, max_forward_months=3):
     times.first.check()
 
 
-def autofill_flow(page, service_label):
+def wait_for_dates_on_page3(page, deadline=None):
+    last_page3_notice = 0.0
+    while True:
+        ensure_profile_running()
+        if page.locator("#broneering_esindus").count() > 0:
+            raise NoDatesAvailable(
+                "Session reset to Page 1; returning to the monitor to authenticate again."
+            )
+        try:
+            pick_first_slot(page, max_forward_months=3)
+            return
+        except NoDatesAvailable as no_dates:
+            if deadline is not None and time.time() >= deadline:
+                raise NoDatesAvailable(
+                    f"{no_dates} Workflow window ended; the next run will check again."
+                ) from no_dates
+            stamp = time.strftime("%H:%M:%S")
+            print(f"[{stamp}] {no_dates} Reloading Page 3 without another CAPTCHA solve.")
+            if time.time() - last_page3_notice > REALERT:
+                update_backend_status(
+                    "RUNNING",
+                    event_type="NO_DATES_YET",
+                    message=(
+                        f"{no_dates} Polling Page 3 directly without spending CAPTCHA credits."
+                    ),
+                )
+                notify(
+                    f"Estonia {CITY}: {no_dates} "
+                    "Polling Page 3 directly without another CAPTCHA solve."
+                )
+                last_page3_notice = time.time()
+            page.wait_for_timeout(3000)
+            try:
+                page.reload(wait_until="domcontentloaded", timeout=40000)
+            except PlaywrightTimeoutError as error:
+                print(f"Page 3 reload timed out; retrying: {error}")
+            page.wait_for_timeout(1500)
+
+
+def autofill_flow(page, service_label, deadline=None):
     ensure_profile_running()
     page.locator("#broneering_toiming").select_option(label=service_label)
 
@@ -409,9 +448,9 @@ def autofill_flow(page, service_label):
         send_photo(page.screenshot(full_page=True), f"Page 2 Error: {e}", stage="error")
         raise e
 
-    # Page 3 -> Date, time, note -> Screenshot -> Final CAPTCHA -> Book
-    ensure_profile_running()
-    pick_first_slot(page, max_forward_months=3)
+    # Stay on Page 3 while checking for newly opened dates; reloads reuse the session.
+    wait_for_dates_on_page3(page, deadline)
+
     note = page.get_by_label(re.compile("specifying information", re.I))
     if note.count() == 0:
         note = page.locator("textarea")
@@ -596,7 +635,11 @@ def main():
                                     last_no_dates_notice = time.time()
                             else:
                                 try:
-                                    if autofill_flow(page, match):
+                                    if autofill_flow(
+                                        page,
+                                        match,
+                                        deadline=start + max(LOOP_SECONDS, 0),
+                                    ):
                                         booked = True
                                         with open(f"{OUT}/booked.flag", "w", encoding="utf-8") as flag:
                                             flag.write("1")

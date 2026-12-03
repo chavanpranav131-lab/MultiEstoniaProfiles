@@ -257,7 +257,12 @@ function addTimelineEvent(event) {
   const body = document.createElement("div");
   body.className = "activity-body";
   const heading = document.createElement("strong");
-  heading.textContent = event.event_type.replaceAll("_", " ");
+  if (event.event_type === "NO_DATES_YET") {
+    heading.className = "activity-event-badge event-waiting";
+    heading.textContent = "WAITING FOR DATES";
+  } else {
+    heading.textContent = event.event_type.replaceAll("_", " ");
+  }
   const message = document.createElement("p");
   message.textContent = event.message;
   const time = document.createElement("time");

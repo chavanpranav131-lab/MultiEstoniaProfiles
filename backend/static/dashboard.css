@@ -204,8 +204,10 @@ h1 { margin: 0; font-size: clamp(2rem, 4vw, 2.7rem); letter-spacing: -.055em; }
 .activity-dot { z-index: 1; width: 15px; height: 15px; margin-top: 2px; border: 3px solid #e9edff; border-radius: 50%; background: #576cda; }
 .activity-dot.event-error { border-color: #ffeded; background: #c84a52; }
 .activity-dot.event-booked { border-color: #def5e9; background: #16835d; }
+.activity-dot.event-no_dates_yet { border-color: #fff0c2; background: #bd8218; }
 .activity-body { min-width: 0; }
 .activity-body strong { display: block; margin-bottom: 4px; color: #35415a; font-size: .76rem; text-transform: capitalize; }
+.activity-body .activity-event-badge { display: inline-flex; width: fit-content; border-radius: 999px; padding: 4px 8px; color: #80570d; background: #fff3d4; font-size: .63rem; font-weight: 850; letter-spacing: .04em; }
 .activity-body p { margin: 0; color: #67738a; font-size: .77rem; line-height: 1.5; overflow-wrap: anywhere; }
 .activity-body time { display: block; margin-top: 6px; color: #99a1b0; font-size: .65rem; }
 .timeline-empty { margin: 0; color: #8791a5; font-size: .78rem; line-height: 1.6; }
