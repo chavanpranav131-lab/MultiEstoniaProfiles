@@ -865,6 +865,25 @@ def list_profile_notifications(
     return list(reversed(events))
 
 
+@app.delete("/api/profiles/{profile_id}/notifications")
+def clear_profile_notifications(
+    profile_id: str,
+    _: DashboardSession = Depends(require_dashboard),
+    db: Session = Depends(get_db),
+):
+    profile_exists = db.query(Profile.id).filter(Profile.id == profile_id).first()
+    if not profile_exists:
+        raise HTTPException(status_code=404, detail="Profile not found")
+
+    deleted_count = (
+        db.query(ProfileNotification)
+        .filter(ProfileNotification.profile_id == profile_id)
+        .delete(synchronize_session=False)
+    )
+    db.commit()
+    return {"deleted_count": deleted_count}
+
+
 @app.get("/api/notifications", response_model=list[ProfileNotificationResponse])
 def list_notifications(
     after_id: int = Query(default=0, ge=0),

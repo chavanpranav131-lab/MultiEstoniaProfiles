@@ -202,6 +202,7 @@ h1 { margin: 0; font-size: clamp(2rem, 4vw, 2.7rem); letter-spacing: -.055em; }
 .timeline-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 14px; }
 .timeline-controls label { color: #79849a; font-size: .7rem; font-weight: 700; }
 .timeline-controls select { min-width: 165px; max-width: 100%; border: 1px solid #dfe4ed; border-radius: 8px; padding: 7px 9px; color: #35415a; background: #fff; font: inherit; font-size: .72rem; }
+.timeline-controls .button { min-height: 32px; padding: 0 10px; font-size: .7rem; }
 .timeline-count { margin-left: auto; color: #8993a7; font-size: .68rem; }
 .activity-item[hidden] { display: none; }
 .activity-timeline { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }

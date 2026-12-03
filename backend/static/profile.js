@@ -6,8 +6,10 @@ const timelineFilter = document.querySelector("#timeline-filter");
 const timelineCount = document.querySelector("#timeline-count");
 const timelineContent = document.querySelector("#activity-timeline-content");
 const timelineToggle = document.querySelector("#toggle-activity-timeline");
+const timelineClear = document.querySelector("#clear-activity-timeline");
 let profile;
 let latestEventId = 0;
+let timelineRequestVersion = 0;
 let confirmHandler;
 let renderedScreenshotIds = "";
 let activeScreenshot;
@@ -324,10 +326,12 @@ async function refreshProfile() {
 }
 
 async function refreshTimeline() {
+  const requestVersion = timelineRequestVersion;
   try {
     const events = await api(
       `/api/profiles/${encodeURIComponent(profileId)}/notifications?after_id=${latestEventId}`,
     );
+    if (requestVersion !== timelineRequestVersion) return;
     for (const event of events) {
       latestEventId = Math.max(latestEventId, event.id);
       addTimelineEvent(event);
@@ -338,6 +342,38 @@ async function refreshTimeline() {
     }
   } catch (error) {
     console.error("Could not load profile activity:", error);
+  }
+}
+
+async function clearTimeline() {
+  const confirmed = await confirmAction({
+    title: "Permanently clear this activity timeline?",
+    message: "This deletes the stored activity entries for this profile from the dashboard and notification feed. It does not delete run replay events, availability history, screenshots, or the applicant profile.",
+    checklist: [
+      ["Profile", profile ? `${profile.first_name} ${profile.surname} (${profileId})` : profileId],
+      ["Action", "Delete all stored timeline entries"],
+    ],
+    acceptText: "Clear timeline",
+    danger: true,
+  });
+  if (!confirmed) return;
+
+  timelineClear.disabled = true;
+  timelineRequestVersion += 1;
+  try {
+    const result = await api(
+      `/api/profiles/${encodeURIComponent(profileId)}/notifications`,
+      { method: "DELETE" },
+    );
+    timeline.replaceChildren();
+    timelineFilter.value = "all";
+    applyTimelineFilter();
+    window.profileNotifications.removeProfile(profileId);
+    showToast(`Cleared ${result.deleted_count} timeline entries. Run replay and availability history were kept.`);
+  } catch (error) {
+    showToast(`Could not clear activity timeline: ${error.message}`, "error");
+  } finally {
+    timelineClear.disabled = false;
   }
 }
 
@@ -578,6 +614,7 @@ document.querySelector("#confirm-dialog").addEventListener("cancel", () => {
   }
 });
 timelineFilter.addEventListener("change", applyTimelineFilter);
+timelineClear.addEventListener("click", clearTimeline);
 timelineToggle.addEventListener("click", () => {
   const expanded = timelineToggle.getAttribute("aria-expanded") === "true";
   timelineContent.hidden = expanded;
