@@ -1,5 +1,5 @@
 """
-Estonian MFA booking monitor - v7.8 (Staggered Sprint, Zero-Portal-Hit Follower Standby, Auto-Context Reset, Bounded Async Uploads)
+Estonian MFA booking monitor - v7.9 (Never Block CAPTCHA Image, Pixel-Loaded Verification, Staggered Sprint, Zero-Portal-Hit Follower Standby, Auto-Context Reset)
 """
 import os, re, sys, threading, time, requests
 from twocaptcha import TwoCaptcha
@@ -270,10 +270,8 @@ def create_fast_context(browser):
     page = context.new_page()
 
     def handle_route(route):
-        req = route.request
-        if req.resource_type in ("font", "media"):
-            route.abort()
-        elif req.resource_type == "image" and "captcha" not in req.url.lower():
+        # Never block image requests so CAPTCHA PNGs always load cleanly
+        if route.request.resource_type in ("font", "media"):
             route.abort()
         else:
             route.continue_()
@@ -360,6 +358,17 @@ def solve_captcha_with_2captcha(page, stage):
     try:
         img_el = captcha_image(page)
         img_el.wait_for(state="visible", timeout=8000)
+
+        # Wait until the CAPTCHA image pixels have actually decoded (prevents blank white screenshot on Attempt 1)
+        handle = img_el.element_handle()
+        if handle:
+            page.wait_for_function(
+                "el => el && el.complete && el.naturalWidth > 0",
+                arg=handle,
+                timeout=8000,
+            )
+        page.wait_for_timeout(150)
+
         captcha_path = f"{OUT}/captcha_{stage}.png"
         img_el.screenshot(path=captcha_path)
 
