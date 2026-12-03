@@ -24,6 +24,8 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, 
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, inspect, text
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
@@ -40,6 +42,7 @@ from database import Base, engine, get_db
 from models import (
     AlertPreference,
     AvailabilityObservation,
+    CityWatch,
     DashboardSession,
     Profile,
     ProfileNotification,
@@ -50,6 +53,7 @@ from models import (
 from schemas import (
     AlertPreferenceResponse,
     AlertPreferenceUpdate,
+    CityDatesOpenRequest,
     ProfileCreateUpdate,
     ProfileDetailResponse,
     LoginRequest,
@@ -83,6 +87,28 @@ def migrate_screenshot_storage_column() -> None:
 
 
 migrate_screenshot_storage_column()
+
+
+def migrate_city_watch_empty_confirmed_column() -> None:
+    columns = {
+        column["name"] for column in inspect(engine).get_columns("city_watches")
+    }
+    if "empty_confirmed_at" not in columns:
+        column_type = (
+            "TIMESTAMP WITH TIME ZONE"
+            if engine.dialect.name == "postgresql"
+            else "DATETIME"
+        )
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE city_watches "
+                    f"ADD COLUMN empty_confirmed_at {column_type}"
+                )
+            )
+
+
+migrate_city_watch_empty_confirmed_column()
 
 app = FastAPI(
     title="Visa Slot Automation Backend",
@@ -407,6 +433,93 @@ def utc_datetime(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
+
+
+def get_or_create_city_watch(
+    db: Session,
+    city: str,
+    service_match: str,
+    lock: bool = False,
+) -> CityWatch:
+    query = db.query(CityWatch).filter(
+        CityWatch.city == city,
+        CityWatch.service_match == service_match,
+    )
+    if lock:
+        query = query.with_for_update()
+    watch = query.first()
+    if watch:
+        return watch
+
+    values = {"city": city, "service_match": service_match}
+    dialect = db.get_bind().dialect.name
+    if dialect == "postgresql":
+        statement = postgresql_insert(CityWatch).values(**values).on_conflict_do_nothing(
+            index_elements=[CityWatch.city, CityWatch.service_match]
+        )
+    elif dialect == "sqlite":
+        statement = sqlite_insert(CityWatch).values(**values).on_conflict_do_nothing(
+            index_elements=[CityWatch.city, CityWatch.service_match]
+        )
+    else:
+        watch = CityWatch(**values)
+        db.add(watch)
+        db.flush()
+        return watch
+    db.execute(statement)
+    query = db.query(CityWatch).filter(
+        CityWatch.city == city,
+        CityWatch.service_match == service_match,
+    )
+    if lock:
+        query = query.with_for_update()
+    return query.one()
+
+
+def city_watch_master_is_active(db: Session, watch: CityWatch, now: datetime) -> bool:
+    if not watch.master_profile_id or not watch.master_heartbeat_at:
+        return False
+    heartbeat = utc_datetime(watch.master_heartbeat_at)
+    if now - heartbeat > timedelta(seconds=90):
+        return False
+    master = db.query(Profile.status).filter(Profile.id == watch.master_profile_id).scalar()
+    return master == "RUNNING"
+
+
+def release_city_watch_leases(db: Session, profile_id: str) -> None:
+    watches = (
+        db.query(CityWatch)
+        .filter(CityWatch.master_profile_id == profile_id)
+        .with_for_update()
+        .all()
+    )
+    for watch in watches:
+        watch.master_profile_id = None
+        watch.master_heartbeat_at = None
+        watch.empty_confirmed_at = None
+
+
+def empty_confirmation_is_recent(watch: CityWatch, now: datetime) -> bool:
+    return bool(
+        watch.empty_confirmed_at
+        and now - utc_datetime(watch.empty_confirmed_at) < timedelta(hours=6)
+    )
+
+
+def elect_city_watch_role(
+    db: Session,
+    profile: Profile,
+    watch: CityWatch,
+    now: datetime,
+) -> str:
+    active_master = city_watch_master_is_active(db, watch, now)
+    if not active_master or watch.master_profile_id == profile.id:
+        watch.master_profile_id = profile.id
+        watch.master_heartbeat_at = now
+        return "MASTER"
+    if not empty_confirmation_is_recent(watch, now):
+        return "MASTER"
+    return "FOLLOWER"
 
 
 @app.get("/login", include_in_schema=False)
@@ -1171,6 +1284,7 @@ def delete_profile(
     db.query(ProfileNotification).filter(
         ProfileNotification.profile_id == profile_id
     ).delete(synchronize_session=False)
+    release_city_watch_leases(db, profile_id)
     db.delete(profile)
     db.commit()
     try:
@@ -1196,10 +1310,116 @@ def get_runner_profile(
         return RunnerProfileResponse(enabled=False, profile=None)
 
     enabled = profile.status == "RUNNING"
+    role = "FOLLOWER"
+    dates_open = False
+    if enabled:
+        now = datetime.now(timezone.utc)
+        watch = get_or_create_city_watch(
+            db,
+            profile.city or "New Delhi",
+            profile.service_match,
+            lock=True,
+        )
+        role = elect_city_watch_role(db, profile, watch, now)
+        dates_open = bool(
+            watch.dates_open_until
+            and now < utc_datetime(watch.dates_open_until)
+        )
+        db.commit()
     return RunnerProfileResponse(
         enabled=enabled,
         profile=ProfileResponse.model_validate(profile),
+        role=role,
+        dates_open=dates_open,
     )
+
+
+@app.post("/api/city/dates-open")
+def broadcast_city_dates_open(
+    payload: CityDatesOpenRequest,
+    _: None = Depends(verify_bearer_token),
+    db: Session = Depends(get_db),
+):
+    profile = db.query(Profile).filter(Profile.id == payload.profile_id).first()
+    if not profile or profile.status != "RUNNING":
+        raise HTTPException(status_code=409, detail="Only a running profile may signal dates")
+    if profile.city != payload.city or profile.service_match != payload.service_match:
+        raise HTTPException(status_code=409, detail="Signal scope does not match the profile")
+
+    watch = get_or_create_city_watch(db, payload.city, payload.service_match, lock=True)
+    now = datetime.now(timezone.utc)
+    current_master = (
+        watch.master_profile_id == profile.id
+        and city_watch_master_is_active(db, watch, now)
+    )
+    active_signal = bool(
+        watch.dates_open_until and now < utc_datetime(watch.dates_open_until)
+    )
+    if not current_master and empty_confirmation_is_recent(watch, now) and not active_signal:
+        raise HTTPException(status_code=409, detail="Only the active master may signal dates")
+
+    watch.dates_open_until = now + timedelta(minutes=5)
+    watch.empty_confirmed_at = None
+    if watch.master_profile_id == profile.id:
+        watch.master_profile_id = None
+        watch.master_heartbeat_at = None
+    db.commit()
+    return {
+        "ok": True,
+        "dates_open_until": watch.dates_open_until.isoformat(),
+    }
+
+
+@app.post("/api/city/empty-confirmed")
+def confirm_city_empty_calendar(
+    payload: CityDatesOpenRequest,
+    _: None = Depends(verify_bearer_token),
+    db: Session = Depends(get_db),
+):
+    profile = db.query(Profile).filter(Profile.id == payload.profile_id).first()
+    if not profile or profile.status != "RUNNING":
+        raise HTTPException(status_code=409, detail="Only a running profile may confirm an empty calendar")
+    if profile.city != payload.city or profile.service_match != payload.service_match:
+        raise HTTPException(status_code=409, detail="Confirmation scope does not match the profile")
+
+    watch = get_or_create_city_watch(db, payload.city, payload.service_match, lock=True)
+    now = datetime.now(timezone.utc)
+    watch.empty_confirmed_at = now
+    if not city_watch_master_is_active(db, watch, now):
+        watch.master_profile_id = profile.id
+        watch.master_heartbeat_at = now
+    db.commit()
+    return {"ok": True, "empty_confirmed_at": now.isoformat()}
+
+
+@app.get("/api/city/status")
+def get_city_watch_status(
+    city: str = Query(..., min_length=1, max_length=100),
+    service_match: str = Query(..., min_length=1, max_length=100),
+    profile_id: str = Query(..., min_length=1, max_length=100),
+    _: None = Depends(verify_bearer_token),
+    db: Session = Depends(get_db),
+):
+    profile = db.query(Profile).filter(Profile.id == profile_id).first()
+    if not profile or profile.status != "RUNNING":
+        raise HTTPException(status_code=409, detail="Only a running profile may check city status")
+    if profile.city != city or profile.service_match != service_match:
+        raise HTTPException(status_code=409, detail="Status scope does not match the profile")
+
+    now = datetime.now(timezone.utc)
+    watch = get_or_create_city_watch(db, city, service_match, lock=True)
+    role = elect_city_watch_role(db, profile, watch, now)
+    dates_open = bool(
+        watch.dates_open_until
+        and now < utc_datetime(watch.dates_open_until)
+    )
+    has_active_master = city_watch_master_is_active(db, watch, now)
+    db.commit()
+    return {
+        "dates_open": dates_open,
+        "has_active_master": has_active_master,
+        "role": role,
+    }
 
 
 @app.post("/api/profile/status", response_model=ProfileResponse)
@@ -1243,6 +1463,7 @@ def update_profile_status(
     if payload.status in ("BOOKED", "STOPPED", "ERROR"):
         profile.active_run_id = None
         finish_run(db, run_id, payload.status)
+        release_city_watch_leases(db, profile.id)
 
     if payload.availability_checked:
         db.add(
@@ -1401,6 +1622,7 @@ async def stop_profile_monitor(
     run_id_to_cancel = profile.active_run_id
     profile.status = "STOPPED"
     profile.active_run_id = None
+    release_city_watch_leases(db, profile.id)
     add_run_event(
         db,
         profile,

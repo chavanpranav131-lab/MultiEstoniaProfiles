@@ -53,6 +53,17 @@ class ProfileNotification(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
+class CityWatch(Base):
+    __tablename__ = "city_watches"
+
+    city = Column(String(100), primary_key=True)
+    service_match = Column(String(100), primary_key=True)
+    master_profile_id = Column(String(100), nullable=True, index=True)
+    master_heartbeat_at = Column(DateTime(timezone=True), nullable=True)
+    dates_open_until = Column(DateTime(timezone=True), nullable=True)
+    empty_confirmed_at = Column(DateTime(timezone=True), nullable=True)
+
+
 class ProfileScreenshot(Base):
     __tablename__ = "profile_screenshots"
 

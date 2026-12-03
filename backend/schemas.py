@@ -73,6 +73,14 @@ class DashboardProfileResponse(ProfileResponse):
 class RunnerProfileResponse(BaseModel):
     enabled: bool
     profile: Optional[ProfileResponse] = None
+    role: Literal["MASTER", "FOLLOWER"] = "FOLLOWER"
+    dates_open: bool = False
+
+
+class CityDatesOpenRequest(BaseModel):
+    city: str = Field(..., min_length=1, max_length=100)
+    service_match: str = Field(..., min_length=1, max_length=100)
+    profile_id: str = Field(..., min_length=1, max_length=100)
 
 
 class StatusUpdateRequest(BaseModel):
@@ -84,6 +92,7 @@ class StatusUpdateRequest(BaseModel):
         Literal[
             "SLOT_DETECTED",
             "NO_DATES_YET",
+            "SESSION_EXPIRED",
             "CAPTCHA_SOLVED",
             "CAPTCHA_RETRY",
             "BOOKED",

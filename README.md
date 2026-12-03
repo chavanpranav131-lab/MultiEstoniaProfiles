@@ -48,10 +48,18 @@ keep the API secret private and never commit it. The same variables can be
 added to `backend/.env` for local development. Screenshot uploads return a
 service error until all three variables are configured.
 
-Runs are serialized per profile and can run concurrently across different
-profiles. Each runner checks the backend at startup and about once per minute;
-stopping a profile also prevents the self-chained run from continuing. Screenshots
-are sent through Telegram and are not uploaded as GitHub Actions artifacts.
+Runs are serialized per profile and coordinated by city and service. At startup,
+all active profiles in the same city/service group may make an initial Page 3
+check. Once a runner confirms that Page 3 has no dates, the backend elects one
+master to keep polling Page 3; followers stay on Page 1 and check the backend
+about every two seconds without solving CAPTCHAs while waiting. The master lease
+expires after 90 seconds without a heartbeat, allowing another runner to take
+over. When a date is found, the master broadcasts a five-minute wake signal so
+followers can join the booking attempt. Stopping, booking, or failing the master
+releases its lease. The backend creates and additively migrates the city-watch
+table on startup. Stopping a profile also prevents its self-chained run from
+continuing. Screenshots are sent through Telegram and are not uploaded as GitHub
+Actions artifacts.
 
 The dashboard links each profile to a detail page with copyable applicant data,
 a booking-readiness checklist, run replay, and a timestamped activity timeline.
