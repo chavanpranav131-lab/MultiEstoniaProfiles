@@ -1,5 +1,5 @@
 """
-Estonian MFA booking monitor - v8.0 (Hardened Lowercase CAPTCHA Pipeline, Stale-Image Guard, Staggered Sprint, Zero-Portal-Hit Follower Standby, Auto-Context Reset)
+Estonian MFA booking monitor - v8.1 (Clean Normal Image CAPTCHA, Staggered Sprint, Zero-Portal-Hit Follower Standby, Auto-Context Reset)
 """
 import os, re, sys, threading, time, requests
 from twocaptcha import TwoCaptcha
@@ -354,95 +354,28 @@ def captcha_image(page):
     return loc.first
 
 
-def refresh_captcha_image(page):
-    """Clicks 'Uuenda' and waits for the CAPTCHA <img> to load a fresh image."""
-    refresh_btn = page.get_by_role("button", name=re.compile("Uuenda|refresh|reload", re.I))
-    if refresh_btn.count() == 0:
-        return
-    img_el = captcha_image(page)
-    old_src = img_el.get_attribute("src") or ""
-    refresh_btn.first.click()
-    try:
-        page.wait_for_function(
-            """([img, prev]) => {
-                if (!img || !img.complete || img.naturalWidth === 0) return false;
-                return (img.getAttribute('src') || '') !== prev;
-            }""",
-            arg=[img_el.element_handle(), old_src],
-            timeout=5000,
-        )
-    except Exception:
-        page.wait_for_timeout(600)
-
-
-def wait_for_captcha_pixels(page, img_el):
-    img_el.wait_for(state="visible", timeout=8000)
-    handle = img_el.element_handle()
-    if handle:
-        page.wait_for_function(
-            "el => el && el.complete && el.naturalWidth > 0",
-            arg=handle,
-            timeout=8000,
-        )
-    page.wait_for_timeout(150)
-
-
 def solve_captcha_with_2captcha(page, stage):
     try:
         img_el = captcha_image(page)
-        wait_for_captcha_pixels(page, img_el)
+        img_el.wait_for(state="visible", timeout=8000)
 
-        # Unique per-profile timestamped filename prevents cross-attempt or cross-runner file collisions
-        captcha_path = f"{OUT}/captcha_{PROFILE_ID}_{stage}_{int(time.time() * 1000)}.png"
+        captcha_path = f"{OUT}/captcha_{PROFILE_ID}_{stage}.png"
         img_el.screenshot(path=captcha_path)
 
-        solve_started = time.monotonic()
+        # Normal Image CAPTCHA — no length, case, or extra constraints
         if hasattr(solver, "normal"):
-            result = solver.normal(captcha_path, caseSensitive=0, minLen=5, maxLen=7)
+            result = solver.normal(captcha_path)
         else:
-            result = solver.solve(file=captcha_path, caseSensitive=0, minLen=5, maxLen=7)
-        solve_elapsed = time.monotonic() - solve_started
+            result = solver.solve(file=captcha_path)
 
-        # Clean up temporary capture file
-        try:
-            os.remove(captcha_path)
-        except OSError:
-            pass
-
-        # Estonian MFA CAPTCHAs are strictly lowercase alphanumeric characters
-        raw_code = result.get("code", "")
-        captcha_text = re.sub(r"[^a-zA-Z0-9]", "", raw_code).lower()
+        captcha_text = result.get("code", "").strip()
         captcha_id = result.get("captchaId")
 
-        print(f"[{stage}] 2Captcha solved in {solve_elapsed:.1f}s -> '{captcha_text}' (raw: '{raw_code}', ID: {captcha_id})")
+        print(f"[{stage}] 2Captcha solved text: '{captcha_text}' (ID: {captcha_id})")
 
-        # Guard against expired session CAPTCHA tokens if worker queue took too long
-        if solve_elapsed > 50.0:
-            print(f"[{stage}] Solve took {solve_elapsed:.1f}s; refreshing CAPTCHA to avoid expired token.")
-            refresh_captcha_image(page)
-            return None
-
-        # Guard against truncated or non-alphanumeric worker reads (Estonian CAPTCHAs are 5-7 chars)
-        if not (5 <= len(captcha_text) <= 7):
-            print(f"[{stage}] Invalid CAPTCHA length ({len(captcha_text)} chars): '{captcha_text}'; reporting & refreshing.")
-            if captcha_id:
-                try:
-                    solver.report(captcha_id, False)
-                except Exception:
-                    pass
-            refresh_captcha_image(page)
-            return None
-
-        inp = captcha_input(page)
-        inp.click()
-        inp.fill("")
-        inp.fill(captcha_text)
-
-        # Verify input value actually registered before returning
-        if inp.input_value().strip().lower() != captcha_text:
-            inp.fill(captcha_text)
-
-        return captcha_id
+        if captcha_text:
+            captcha_input(page).fill(captcha_text)
+            return captcha_id
     except Exception as e:
         print(f"2Captcha error on {stage}: {e}")
     return None
