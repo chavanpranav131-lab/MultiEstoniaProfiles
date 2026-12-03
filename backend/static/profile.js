@@ -4,6 +4,8 @@ const timeline = document.querySelector("#activity-timeline");
 const timelineEmpty = document.querySelector("#timeline-empty");
 const timelineFilter = document.querySelector("#timeline-filter");
 const timelineCount = document.querySelector("#timeline-count");
+const timelineContent = document.querySelector("#activity-timeline-content");
+const timelineToggle = document.querySelector("#toggle-activity-timeline");
 let profile;
 let latestEventId = 0;
 let confirmHandler;
@@ -576,6 +578,12 @@ document.querySelector("#confirm-dialog").addEventListener("cancel", () => {
   }
 });
 timelineFilter.addEventListener("change", applyTimelineFilter);
+timelineToggle.addEventListener("click", () => {
+  const expanded = timelineToggle.getAttribute("aria-expanded") === "true";
+  timelineContent.hidden = expanded;
+  timelineToggle.setAttribute("aria-expanded", String(!expanded));
+  timelineToggle.textContent = expanded ? "Expand" : "Minimize";
+});
 document.querySelector("#run-selector").addEventListener("change", renderSelectedRun);
 document.querySelector("#replay-position").addEventListener("input", (event) => {
   stopReplay();

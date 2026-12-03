@@ -198,6 +198,7 @@ h1 { margin: 0; font-size: clamp(2rem, 4vw, 2.7rem); letter-spacing: -.055em; }
 .live-indicator { display: inline-flex; align-items: center; gap: 6px; color: #16835d; font-size: .7rem; font-weight: 750; }
 .live-indicator span { width: 7px; height: 7px; border-radius: 50%; background: #1aa16f; box-shadow: 0 0 0 4px #e6f7ef; }
 .timeline-panel { grid-column: 2; grid-row: 1 / span 2; }
+.timeline-heading-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 10px; }
 .timeline-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 14px; }
 .timeline-controls label { color: #79849a; font-size: .7rem; font-weight: 700; }
 .timeline-controls select { min-width: 165px; max-width: 100%; border: 1px solid #dfe4ed; border-radius: 8px; padding: 7px 9px; color: #35415a; background: #fff; font: inherit; font-size: .72rem; }

@@ -100,23 +100,34 @@
               <p class="eyebrow">RUN ACTIVITY</p>
               <h2>Activity timeline</h2>
             </div>
-            <span class="live-indicator"><span></span> Live</span>
+            <div class="timeline-heading-actions">
+              <span class="live-indicator"><span></span> Live</span>
+              <button
+                id="toggle-activity-timeline"
+                class="text-button"
+                type="button"
+                aria-expanded="true"
+                aria-controls="activity-timeline-content"
+              >Minimize</button>
+            </div>
           </div>
-          <div class="timeline-controls">
-            <label for="timeline-filter">Show</label>
-            <select id="timeline-filter" aria-label="Filter activity timeline">
-              <option value="all">All activity</option>
-              <option value="availability">Availability and dates</option>
-              <option value="captcha">CAPTCHA</option>
-              <option value="booking">Booking</option>
-              <option value="errors">Errors and session</option>
-              <option value="runner">Runner status</option>
-              <option value="other">Other events</option>
-            </select>
-            <span id="timeline-count" class="timeline-count" aria-live="polite"></span>
+          <div id="activity-timeline-content">
+            <div class="timeline-controls">
+              <label for="timeline-filter">Show</label>
+              <select id="timeline-filter" aria-label="Filter activity timeline">
+                <option value="all">All activity</option>
+                <option value="availability">Availability and dates</option>
+                <option value="captcha">CAPTCHA</option>
+                <option value="booking">Booking</option>
+                <option value="errors">Errors and session</option>
+                <option value="runner">Runner status</option>
+                <option value="other">Other events</option>
+              </select>
+              <span id="timeline-count" class="timeline-count" aria-live="polite"></span>
+            </div>
+            <ol id="activity-timeline" class="activity-timeline"></ol>
+            <p id="timeline-empty" class="timeline-empty" hidden>No activity yet. Events will appear here as the runner reports them.</p>
           </div>
-          <ol id="activity-timeline" class="activity-timeline"></ol>
-          <p id="timeline-empty" class="timeline-empty" hidden>No activity yet. Events will appear here as the runner reports them.</p>
         </section>
 
         <section class="detail-panel run-replay-panel" id="run-replay">
