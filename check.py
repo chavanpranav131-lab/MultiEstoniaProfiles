@@ -1,5 +1,5 @@
 """
-Estonian MFA booking monitor - v7.7 (Staggered Sprint, Zero-Portal-Hit Follower Standby, Auto-Context Reset, Async Uploads)
+Estonian MFA booking monitor - v7.8 (Staggered Sprint, Zero-Portal-Hit Follower Standby, Auto-Context Reset, Bounded Async Uploads)
 """
 import os, re, sys, threading, time, requests
 from twocaptcha import TwoCaptcha
@@ -170,6 +170,7 @@ def broadcast_dates_open():
         except Exception as exc:
             print(f"Could not broadcast available dates: {exc}")
 
+    upload_threads[:] = [th for th in upload_threads if th.is_alive()]
     t = threading.Thread(target=_send, daemon=True)
     t.start()
     upload_threads.append(t)
@@ -257,6 +258,7 @@ def send_photo(data: bytes, caption: str, stage: str = "general", blocking: bool
     if blocking:
         _upload_photo_worker(data, caption, stage)
         return
+    upload_threads[:] = [th for th in upload_threads if th.is_alive()]
     t = threading.Thread(target=_upload_photo_worker, args=(data, caption, stage), daemon=True)
     t.start()
     upload_threads.append(t)
@@ -264,6 +266,7 @@ def send_photo(data: bytes, caption: str, stage: str = "general", blocking: bool
 
 def create_fast_context(browser):
     context = browser.new_context(viewport={"width": 1280, "height": 1600})
+    context.set_default_timeout(15000)
     page = context.new_page()
 
     def handle_route(route):
@@ -832,6 +835,14 @@ def main():
                                 if time.time() - last_no_dates_notice > REALERT:
                                     notify(f"Slots exist in {CITY} but none match '{SERVICE_MATCH}'.")
                                     last_no_dates_notice = time.time()
+                            elif ROLE == "FOLLOWER" and not DATES_OPEN:
+                                follower_standby = True
+                                if time.time() - last_follower_notice >= 60:
+                                    print(
+                                        f"[{stamp}] Standby as FOLLOWER for "
+                                        f"{CITY} / {SERVICE_MATCH}; waiting for the master signal."
+                                    )
+                                    last_follower_notice = time.time()
                             else:
                                 try:
                                     if autofill_flow(
