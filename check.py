@@ -1,5 +1,5 @@
 """
-Estonian MFA booking monitor - v7.2 (Current + Next 3 Months Scan & Continuous Retry Until Dates Open)
+Estonian MFA booking monitor - v7.4 (SessionExpired Separation, Deadline Preserved, Verified Page 3 Markers)
 """
 import os, re, sys, time, requests
 from twocaptcha import TwoCaptcha
@@ -37,6 +37,10 @@ class MonitoringStopped(Exception):
 
 
 class NoDatesAvailable(Exception):
+    pass
+
+
+class SessionExpired(Exception):
     pass
 
 
@@ -268,6 +272,17 @@ def click_next(page, name_pat="next page|book the appointment"):
     page.wait_for_timeout(1500)
 
 
+def is_page3_ready(page):
+    """
+    Verified against live no-dates Page 3 screenshot:
+    #broneering_esindus is absent and the 'Book the appointment' button is visible.
+    """
+    if page.locator("#broneering_esindus").count() > 0 and page.locator("#broneering_esindus").first.is_visible():
+        return False
+    book_btn = page.get_by_role("button", name=re.compile("book the appointment", re.I))
+    return book_btn.count() > 0 and book_btn.first.is_visible()
+
+
 def pick_first_slot(page, max_forward_months=3):
     day_selectors = [
         ".flatpickr-day:not(.flatpickr-disabled):not(.prevMonthDay):not(.nextMonthDay)",
@@ -326,10 +341,13 @@ def wait_for_dates_on_page3(page, deadline=None):
     last_page3_notice = 0.0
     while True:
         ensure_profile_running()
-        if page.locator("#broneering_esindus").count() > 0:
-            raise NoDatesAvailable(
-                "Session reset to Page 1; returning to the monitor to authenticate again."
+
+        # Check Page 3 marker after page render so session redirects are distinguished from empty calendars
+        if not is_page3_ready(page):
+            raise SessionExpired(
+                "Session expired or redirected away from Page 3; returning to monitor to re-authenticate."
             )
+
         try:
             pick_first_slot(page, max_forward_months=3)
             return
@@ -491,13 +509,23 @@ def autofill_flow(page, service_label, deadline=None):
         page.wait_for_timeout(2000)
 
         body_text = page.inner_text("body").lower()
-        if "booked" in body_text or "confirmation" in body_text or "success" in body_text:
+        has_confirmation = any(w in body_text for w in ("booked", "confirmation", "success"))
+        page1_visible = (
+            page.locator("#broneering_esindus").count() > 0
+            and page.locator("#broneering_esindus").first.is_visible()
+        )
+
+        if has_confirmation:
             try:
                 solver.report(captcha_id, True)
             except Exception:
                 pass
             success_final = True
             break
+        elif page1_visible:
+            raise SessionExpired(
+                "Session expired during final submission (redirected to Page 1 without confirmation); re-authenticating."
+            )
         else:
             update_backend_status(
                 "RUNNING",
@@ -646,6 +674,14 @@ def main():
                                         update_backend_status("BOOKED")
                                     else:
                                         notify("Auto-fill stopped (2Captcha failed). Continuing to monitor...")
+                                except SessionExpired as se:
+                                    print(f"[{stamp}] {se}")
+                                    update_backend_status(
+                                        "RUNNING",
+                                        event_type="SESSION_EXPIRED",
+                                        message=str(se),
+                                    )
+                                    continue
                                 except NoDatesAvailable as nda:
                                     print(f"[{stamp}] {nda} Continuing continuous loop...")
                                     if time.time() - last_no_dates_notice > REALERT:
