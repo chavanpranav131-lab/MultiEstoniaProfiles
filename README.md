@@ -42,6 +42,12 @@ access to that repository. `GH_WORKFLOW_FILE` and `GH_REF` are optional; they
 default to `check.yml` and `main`. Set the same `API_SECRET` and a publicly
 reachable HTTPS `BACKEND_URL` in the GitHub Actions repository secrets. Redeploy
 after changing environment settings.
+For persistent screenshot uploads, also set `CLOUDINARY_CLOUD_NAME`,
+`CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET` in Render's Environment
+settings. Find these values in the Cloudinary console; keep the API secret
+private and never commit it. The same variables can be added to `backend/.env`
+for local development. Screenshot uploads return a clear service error until
+all three variables are configured.
 
 Runs are serialized per profile and can run concurrently across different
 profiles. Each runner checks the backend at startup and about once per minute;
@@ -60,20 +66,16 @@ profile state every 10 seconds. Smart alerts can be filtered by event type and
 quiet hours; browser desktop alerts and sound are opt-in. Availability checks
 are recorded roughly once per minute while each runner is active and shown as a
 daily history chart.
-Runner screenshots are stored under `<UPLOAD_DIR>/<profile_id>/`, with
-metadata in the `profile_screenshots` database table, and displayed on the
-profile detail page. The screenshot upload endpoint uses the runner's
-`API_SECRET`; viewing screenshot files also requires a signed-in dashboard
-session. One-click profile reports download a private PDF with applicant,
-run-replay, recent availability data, and saved screenshots. Locally,
-`UPLOAD_DIR` defaults to `backend/uploads`. On Render, local files disappear
-when an instance is replaced unless a persistent disk is mounted. Create/attach
-a persistent disk to the web service (for example, mounted at `/var/data`) and
-set the service environment variable `UPLOAD_DIR=/var/data/uploads`, then
-redeploy. The directory is created automatically inside that mounted disk.
-Existing image records whose files were already lost cannot be restored by a
-redeploy; those screenshots must be captured/uploaded again after persistent
-storage is configured.
+New runner screenshots are uploaded to Cloudinary under
+`estonia_visa/profile_<profile_id>`; their delivery URL and Cloudinary public ID
+are stored in the `profile_screenshots` database table. The dashboard renders
+Cloudinary images directly, while legacy local screenshot URLs remain supported.
+Deleting a Cloudinary screenshot removes the remote image and its database
+record. The screenshot upload endpoint uses the runner's `API_SECRET`, and
+dashboard data and image management require a signed-in session. Cloudinary's
+default `upload` delivery URLs are public to anyone who has the URL; avoid
+sharing them. One-click profile reports download a private PDF with applicant,
+run-replay, recent availability data, and saved screenshots.
 
 The login protects dashboard APIs and private screenshots, but a production
 deployment must still use HTTPS, keep credentials private, and restrict access

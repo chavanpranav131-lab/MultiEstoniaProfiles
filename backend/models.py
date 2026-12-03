@@ -66,6 +66,7 @@ class ProfileScreenshot(Base):
     stage = Column(String(40), nullable=False, default="general")
     caption = Column(String(250), nullable=True)
     image_url = Column(String(500), nullable=False)
+    cloudinary_public_id = Column(String(255), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
     profile = relationship("Profile", back_populates="screenshots")
