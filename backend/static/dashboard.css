@@ -75,6 +75,7 @@ h1 { margin: 0; font-size: clamp(2rem, 4vw, 2.7rem); letter-spacing: -.055em; }
 .refresh-button span { font-size: 1.2rem; }
 
 .profile-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.role-explainer { margin: 0 0 12px; color: #748099; font-size: .78rem; }
 .profile-card {
   min-width: 0;
   padding: 20px;
@@ -99,7 +100,11 @@ h1 { margin: 0; font-size: clamp(2rem, 4vw, 2.7rem); letter-spacing: -.055em; }
 .card-title { min-width: 0; flex: 1; }
 .card-title h2 { overflow: hidden; margin: 0; font-size: 1rem; text-overflow: ellipsis; white-space: nowrap; }
 .profile-id-label { overflow: hidden; margin: 5px 0 0; color: #8993a7; font-size: .76rem; text-overflow: ellipsis; }
+.profile-badges { display: flex; flex: 0 0 auto; flex-direction: column; align-items: flex-end; gap: 6px; }
 .status-badge { border-radius: 999px; padding: 6px 9px; background: #f0f2f6; color: #647087; font-size: .65rem; font-weight: 850; letter-spacing: .06em; white-space: nowrap; }
+.coordination-badge { border-radius: 999px; padding: 5px 8px; color: #4258a8; background: #edf0ff; font-size: .62rem; font-weight: 850; letter-spacing: .05em; white-space: nowrap; }
+.coordination-badge.role-master { color: #14754f; background: #e6f7ef; }
+.coordination-badge.role-follower { color: #80570d; background: #fff3d4; }
 .status-running { background: #e6f7ef; color: #14754f; }
 .status-stopped { background: #edf0f5; color: #58647b; }
 .status-booked { background: #e9edff; color: #4054be; }

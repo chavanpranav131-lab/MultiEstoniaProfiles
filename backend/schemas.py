@@ -63,11 +63,23 @@ class ReadinessResponse(BaseModel):
 class ProfileDetailResponse(ProfileResponse):
     screenshots: list[ProfileScreenshotResponse] = Field(default_factory=list)
     readiness: ReadinessResponse
+    monitor_role: Optional[Literal["MASTER", "FOLLOWER"]] = None
 
 
 class DashboardProfileResponse(ProfileResponse):
     readiness: ReadinessResponse
     last_activity_at: Optional[datetime] = None
+    monitor_role: Optional[Literal["MASTER", "FOLLOWER"]] = None
+
+
+class CityWatchCoordinationState(BaseModel):
+    city: str
+    service_match: str
+    master_profile_id: Optional[str] = None
+    master_heartbeat_at: Optional[datetime] = None
+    empty_confirmed_at: Optional[datetime] = None
+
+    model_config = {"from_attributes": True}
 
 
 class RunnerProfileResponse(BaseModel):

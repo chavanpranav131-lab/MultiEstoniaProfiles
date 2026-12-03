@@ -53,6 +53,7 @@ from models import (
 from schemas import (
     AlertPreferenceResponse,
     AlertPreferenceUpdate,
+    CityWatchCoordinationState,
     CityDatesOpenRequest,
     ProfileCreateUpdate,
     ProfileDetailResponse,
@@ -522,6 +523,53 @@ def elect_city_watch_role(
     return "FOLLOWER"
 
 
+def dashboard_coordination_roles(
+    db: Session,
+    profiles: list[ProfileResponse],
+    now: datetime,
+) -> dict[str, str]:
+    running_groups: dict[tuple[str, str], list[ProfileResponse]] = {}
+    for profile in profiles:
+        if profile.status != "RUNNING":
+            continue
+        key = (profile.city or "New Delhi", profile.service_match)
+        running_groups.setdefault(key, []).append(profile)
+
+    watches = {
+        (watch.city, watch.service_match): watch
+        for watch in (
+            CityWatchCoordinationState.model_validate(record)
+            for record in db.query(CityWatch).all()
+        )
+    }
+    roles: dict[str, str] = {}
+    for key, group_profiles in running_groups.items():
+        watch = watches.get(key)
+        group_profile_ids = {profile.id for profile in group_profiles}
+        active_master = bool(
+            watch
+            and watch.master_profile_id in group_profile_ids
+            and watch.master_heartbeat_at
+            and now - utc_datetime(watch.master_heartbeat_at) <= timedelta(seconds=90)
+        )
+        empty_confirmed_at = watch.empty_confirmed_at if watch else None
+        recent_empty_confirmation = bool(
+            empty_confirmed_at
+            and now - utc_datetime(empty_confirmed_at) < timedelta(hours=6)
+        )
+        coordinated = bool(active_master and recent_empty_confirmation)
+        master_profile_id = (
+            watch.master_profile_id if coordinated and watch else None
+        )
+        for profile in group_profiles:
+            roles[profile.id] = (
+                "MASTER"
+                if not coordinated or profile.id == master_profile_id
+                else "FOLLOWER"
+            )
+    return roles
+
+
 @app.get("/login", include_in_schema=False)
 def login_page():
     return FileResponse(LOGIN_PAGE, headers={"Cache-Control": "no-store"})
@@ -628,15 +676,20 @@ def list_profiles(
     db: Session = Depends(get_db),
 ):
     profiles = db.query(Profile).order_by(Profile.id).all()
+    profile_responses = [ProfileResponse.model_validate(profile) for profile in profiles]
+    monitor_roles = dashboard_coordination_roles(
+        db, profile_responses, datetime.now(timezone.utc)
+    )
     return [
         {
-            **ProfileResponse.model_validate(profile).model_dump(),
+            **profile_response.model_dump(),
             "readiness": readiness_for(profile),
+            "monitor_role": monitor_roles.get(profile_response.id),
             "last_activity_at": db.query(func.max(ProfileNotification.created_at))
             .filter(ProfileNotification.profile_id == profile.id)
             .scalar(),
         }
-        for profile in profiles
+        for profile, profile_response in zip(profiles, profile_responses)
     ]
 
 
@@ -649,10 +702,24 @@ def get_profile(
     profile = db.query(Profile).filter(Profile.id == profile_id).first()
     if not profile:
         raise HTTPException(status_code=404, detail="Profile not found")
+    profile_response = ProfileResponse.model_validate(profile)
+    running_group = db.query(Profile).filter(
+        Profile.status == "RUNNING",
+        Profile.city == (profile_response.city or "New Delhi"),
+        Profile.service_match == profile_response.service_match,
+    ).all()
+    running_group_responses = [
+        ProfileResponse.model_validate(running_profile)
+        for running_profile in running_group
+    ]
+    monitor_roles = dashboard_coordination_roles(
+        db, running_group_responses, datetime.now(timezone.utc)
+    )
     return {
-        **ProfileResponse.model_validate(profile).model_dump(),
+        **profile_response.model_dump(),
         "readiness": readiness_for(profile),
         "screenshots": profile.screenshots,
+        "monitor_role": monitor_roles.get(profile_response.id),
     }
 
 

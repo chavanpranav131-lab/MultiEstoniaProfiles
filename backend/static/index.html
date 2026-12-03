@@ -150,6 +150,9 @@
 
       <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
       <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
+      <p class="role-explainer">
+        Roles are per city and service. Multiple MASTER badges are expected during the initial or dates-open sprint.
+      </p>
       <section id="profile-list" class="profile-grid" aria-label="Applicant profiles" aria-live="polite"></section>
       <section id="empty-state" class="empty-state" hidden>
         <div class="empty-icon" aria-hidden="true">◎</div>
@@ -250,7 +253,10 @@
             <h2><a class="profile-link person-name"></a></h2>
             <p class="profile-id-label"></p>
           </div>
-          <span class="status-badge"></span>
+          <div class="profile-badges">
+            <span class="status-badge"></span>
+            <span class="coordination-badge" hidden></span>
+          </div>
         </div>
         <span class="card-alert-count" hidden></span>
         <div class="readiness-summary">

@@ -86,6 +86,17 @@ function renderProfile() {
   document.querySelector("#profile-id").textContent = profile.id;
   document.title = `${profile.first_name} ${profile.surname} · Profile`;
   setStatus(profile.status);
+  const roleBadge = document.querySelector("#profile-monitor-role");
+  const monitorRole = profile.status === "RUNNING" ? profile.monitor_role : null;
+  roleBadge.hidden = !monitorRole;
+  roleBadge.textContent = monitorRole || "";
+  roleBadge.classList.toggle("role-master", monitorRole === "MASTER");
+  roleBadge.classList.toggle("role-follower", monitorRole === "FOLLOWER");
+  roleBadge.title = monitorRole === "MASTER"
+    ? `MASTER for ${profile.city} / ${profile.service_match}. Multiple profiles may be MASTER during the initial or dates-open sprint.`
+    : monitorRole === "FOLLOWER"
+      ? `FOLLOWER for ${profile.city} / ${profile.service_match}. Waiting for the active MASTER or a dates-open signal.`
+      : "";
   renderScreenshots();
   renderReadiness(profile.readiness);
   document.querySelector("#download-report").href =

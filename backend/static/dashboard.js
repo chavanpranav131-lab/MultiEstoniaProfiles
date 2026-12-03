@@ -89,6 +89,17 @@ function renderProfiles() {
     card.querySelector(".profile-application").textContent = profile.visa_app_no;
     badge.textContent = profile.status;
     badge.classList.add(`status-${profile.status.toLowerCase()}`);
+    const roleBadge = card.querySelector(".coordination-badge");
+    const monitorRole = profile.status === "RUNNING" ? profile.monitor_role : null;
+    roleBadge.hidden = !monitorRole;
+    roleBadge.textContent = monitorRole || "";
+    roleBadge.classList.toggle("role-master", monitorRole === "MASTER");
+    roleBadge.classList.toggle("role-follower", monitorRole === "FOLLOWER");
+    roleBadge.title = monitorRole === "MASTER"
+      ? `MASTER for ${profile.city} / ${profile.service_match}. Multiple profiles may be MASTER during the initial or dates-open sprint.`
+      : monitorRole === "FOLLOWER"
+        ? `FOLLOWER for ${profile.city} / ${profile.service_match}. Waiting for the active MASTER or a dates-open signal.`
+        : "";
 
     const readiness = profile.readiness;
     const readinessPercent = card.querySelector(".readiness-score");
