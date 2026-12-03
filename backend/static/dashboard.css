@@ -261,7 +261,23 @@ h1 { margin: 0; font-size: clamp(2rem, 4vw, 2.7rem); letter-spacing: -.055em; }
 .chart-axis { stroke: #e5e9f1; stroke-width: 1; }
 .chart-label { fill: #8993a7; font: 11px Inter, sans-serif; }
 .chart-line { fill: none; stroke: #4059db; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; }
-.chart-point { fill: #fff; stroke: #4059db; stroke-width: 2; }
+.chart-point { fill: #fff; stroke: #4059db; stroke-width: 2; cursor: pointer; }
+.chart-point:focus { stroke-width: 3; outline: none; }
+.availability-detail { margin: 8px 0 16px; border: 1px solid #dfe5f1; border-radius: 12px; padding: 14px; background: #f9faff; }
+.availability-detail[hidden] { display: none; }
+.availability-detail-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.availability-detail-heading h3 { margin: 0; color: #35415a; font-size: .9rem; }
+.availability-detail-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin: 13px 0; }
+.availability-detail-summary div { min-width: 0; }
+.availability-detail-summary dt { color: #7d8799; font-size: .65rem; font-weight: 750; }
+.availability-detail-summary dd { margin: 4px 0 0; color: #4a566d; font-size: .72rem; overflow-wrap: anywhere; }
+.availability-detail h4 { margin: 12px 0 6px; color: #35415a; font-size: .75rem; }
+.availability-detail-status { margin: 7px 0; color: #79849a; font-size: .68rem; }
+.availability-check-list { display: grid; gap: 7px; max-height: 300px; overflow: auto; margin: 0; padding: 0; list-style: none; }
+.availability-check-list li { display: grid; grid-template-columns: minmax(90px, .7fr) minmax(250px, 1.5fr) minmax(140px, 1fr); gap: 8px; border-top: 1px solid #e9edf3; padding: 8px 0; color: #657187; font-size: .67rem; }
+.availability-check-list strong { color: #4059db; }
+.availability-check-list time { font-variant-numeric: tabular-nums; }
+.availability-check-more { margin-top: 9px; }
 .chart-legend { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 7px; color: #78839a; font-size: .68rem; }
 .chart-legend span { display: inline-flex; align-items: center; gap: 5px; }
 .chart-legend i { width: 8px; height: 8px; border-radius: 50%; background: #4059db; }
@@ -327,6 +343,7 @@ h1 { margin: 0; font-size: clamp(2rem, 4vw, 2.7rem); letter-spacing: -.055em; }
   .detail-topbar { align-items: flex-start; flex-direction: column; }
   .detail-toolbar { justify-content: flex-start; }
   .screenshot-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .availability-check-list li { grid-template-columns: 1fr; gap: 4px; }
 }
 
 @media (max-width: 440px) {

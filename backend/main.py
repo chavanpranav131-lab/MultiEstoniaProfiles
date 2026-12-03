@@ -767,6 +767,21 @@ def list_notifications(
     )
 
 
+@app.get("/api/notifications/recent", response_model=list[ProfileNotificationResponse])
+def recent_notifications(
+    limit: int = Query(default=30, ge=1, le=100),
+    _: DashboardSession = Depends(require_dashboard),
+    db: Session = Depends(get_db),
+):
+    events = (
+        db.query(ProfileNotification)
+        .order_by(ProfileNotification.id.desc())
+        .limit(limit)
+        .all()
+    )
+    return list(reversed(events))
+
+
 @app.get("/api/notifications/latest-id")
 def latest_notification_id(
     _: DashboardSession = Depends(require_dashboard),
@@ -862,9 +877,12 @@ def availability_history(
                 "checks": 0,
                 "available_checks": 0,
                 "services": set(),
+                "first_observed_at": observation.observed_at,
+                "last_observed_at": observation.observed_at,
             },
         )
         bucket["checks"] += 1
+        bucket["last_observed_at"] = observation.observed_at
         services = observation.available_services or []
         if services:
             bucket["available_checks"] += 1
@@ -875,7 +893,16 @@ def availability_history(
         "limit": limit,
         "offset": offset,
         "observations": [
-            {**bucket, "services": sorted(bucket["services"])}
+            {
+                **bucket,
+                "services": sorted(bucket["services"]),
+                "first_observed_at": utc_datetime(bucket["first_observed_at"])
+                .isoformat()
+                .replace("+00:00", "Z"),
+                "last_observed_at": utc_datetime(bucket["last_observed_at"])
+                .isoformat()
+                .replace("+00:00", "Z"),
+            }
             for _, bucket in sorted(daily.items())
         ],
         "records": [

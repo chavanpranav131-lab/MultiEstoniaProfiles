@@ -11,6 +11,7 @@ let editingId = null;
 let confirmHandler;
 let availabilityOffset = 0;
 let availabilityRequestId = 0;
+let availabilityDetailRequestId = 0;
 const AVAILABILITY_PAGE_SIZE = 100;
 
 async function api(path, options = {}) {
@@ -212,9 +213,123 @@ function svgElement(name, attributes = {}) {
   return element;
 }
 
+function formatObservationTime(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value || "Unknown";
+  return `${date.toLocaleString(undefined, {
+    dateStyle: "medium",
+    timeStyle: "medium",
+  })} (UTC ${date.toISOString().replace("T", " ").replace("Z", "")})`;
+}
+
+async function showAvailabilityDetail(bucket, profileId) {
+  const panel = document.querySelector("#availability-detail");
+  const requestId = ++availabilityDetailRequestId;
+  panel.replaceChildren();
+  panel.hidden = false;
+
+  const heading = document.createElement("div");
+  heading.className = "availability-detail-heading";
+  const title = document.createElement("h3");
+  title.textContent = `${bucket.date} · ${bucket.city}`;
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "button button-quiet";
+  close.textContent = "Close details";
+  close.addEventListener("click", () => {
+    panel.hidden = true;
+    panel.replaceChildren();
+  });
+  heading.append(title, close);
+
+  const summary = document.createElement("dl");
+  summary.className = "availability-detail-summary";
+  const summaryItems = [
+    ["First check", formatObservationTime(bucket.first_observed_at)],
+    ["Last check", formatObservationTime(bucket.last_observed_at)],
+    ["Checks", `${bucket.available_checks} with availability · ${bucket.checks} total`],
+    ["Services observed", bucket.services.join(", ") || "No matching services"],
+  ];
+  for (const [label, value] of summaryItems) {
+    const item = document.createElement("div");
+    const term = document.createElement("dt");
+    const description = document.createElement("dd");
+    term.textContent = label;
+    description.textContent = value;
+    item.append(term, description);
+    summary.append(item);
+  }
+
+  const recordsHeading = document.createElement("h4");
+  recordsHeading.textContent = "Individual checks · newest first";
+  const records = document.createElement("ol");
+  records.className = "availability-check-list";
+  const status = document.createElement("p");
+  status.className = "availability-detail-status";
+  status.textContent = "Loading individual checks…";
+  panel.append(heading, summary, recordsHeading, status, records);
+
+  const params = new URLSearchParams({
+    days: "90",
+    from_datetime: `${bucket.date}T00:00:00.000Z`,
+    to_datetime: `${bucket.date}T23:59:59.999Z`,
+    city: bucket.city,
+    limit: String(AVAILABILITY_PAGE_SIZE),
+    offset: "0",
+  });
+  if (profileId) params.set("profile_id", profileId);
+
+  let offset = 0;
+  let total = 0;
+  async function loadChecks() {
+    try {
+      const result = await api(`/api/availability/history?${params}`);
+      if (requestId !== availabilityDetailRequestId) return;
+      total = result.total_records;
+      for (const record of result.records) {
+        const item = document.createElement("li");
+        const applicant = document.createElement("strong");
+        applicant.textContent = record.profile_name;
+        const time = document.createElement("time");
+        time.dateTime = record.observed_at;
+        time.title = `UTC: ${record.observed_at}`;
+        time.textContent = formatObservationTime(record.observed_at);
+        const outcome = document.createElement("span");
+        outcome.textContent = record.available
+          ? `Available · ${record.available_services.join(", ")}`
+          : "No matching services";
+        item.append(applicant, time, outcome);
+        records.append(item);
+      }
+      offset += result.records.length;
+      status.textContent = total
+        ? `Showing ${offset} of ${total} checks for this UTC date.`
+        : "No individual checks found for this date.";
+      more.hidden = offset >= total;
+    } catch (error) {
+      if (requestId !== availabilityDetailRequestId) return;
+      status.textContent = `Could not load individual checks: ${error.message}`;
+      more.hidden = true;
+    }
+  }
+
+  const more = document.createElement("button");
+  more.type = "button";
+  more.className = "button button-quiet availability-check-more";
+  more.textContent = "Load more checks";
+  more.hidden = true;
+  more.addEventListener("click", () => {
+    params.set("offset", String(offset));
+    loadChecks();
+  });
+  panel.append(more);
+  await loadChecks();
+}
+
 async function refreshAvailabilityHistory({ append = false } = {}) {
   const days = document.querySelector("#history-days").value;
   const chart = document.querySelector("#availability-chart");
+  const detail = document.querySelector("#availability-detail");
   const empty = document.querySelector("#availability-empty");
   const recordsBody = document.querySelector("#history-records");
   const requestId = ++availabilityRequestId;
@@ -240,6 +355,8 @@ async function refreshAvailabilityHistory({ append = false } = {}) {
     const records = result.records || [];
     if (!append) {
       chart.replaceChildren();
+      detail.hidden = true;
+      detail.replaceChildren();
       recordsBody.replaceChildren();
     }
     if (!append) {
@@ -258,7 +375,7 @@ async function refreshAvailabilityHistory({ append = false } = {}) {
         const maxValue = Math.max(1, ...result.observations.map((row) => row.available_checks));
         const svg = svgElement("svg", {
           viewBox: `0 0 ${width} ${height}`,
-          role: "img",
+          role: "group",
           "aria-label": `Available appointment observations across ${days} days`,
         });
         for (let tick = 0; tick <= 4; tick += 1) {
@@ -289,13 +406,23 @@ async function refreshAvailabilityHistory({ append = false } = {}) {
           svg.append(line);
           for (const point of points) {
             const marker = svgElement("circle", {
-              cx: point.x, cy: point.y, r: 4, class: "chart-point",
+              cx: point.x, cy: point.y, r: 6, class: "chart-point",
               stroke: colors[cityIndex % colors.length],
+              tabindex: "0",
+              role: "button",
+              "aria-label": `${point.row.date}, ${cityName}: ${point.row.available_checks} available checks out of ${point.row.checks}. First check ${formatObservationTime(point.row.first_observed_at)}. Last check ${formatObservationTime(point.row.last_observed_at)}. Activate for individual checks.`,
             });
             const title = svgElement("title");
             title.textContent =
-              `${point.row.date} · ${cityName}: ${point.row.available_checks} available checks, ${point.row.checks} total checks · ${point.row.services.join(", ") || "No options"}`;
+              `${point.row.date} · ${cityName}: ${point.row.available_checks} available checks, ${point.row.checks} total checks · first ${formatObservationTime(point.row.first_observed_at)} · last ${formatObservationTime(point.row.last_observed_at)} · ${point.row.services.join(", ") || "No options"}`;
             marker.append(title);
+            marker.addEventListener("click", () => showAvailabilityDetail(point.row, profileId));
+            marker.addEventListener("keydown", (event) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                showAvailabilityDetail(point.row, profileId);
+              }
+            });
             svg.append(marker);
           }
         });

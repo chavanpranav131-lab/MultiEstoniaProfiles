@@ -34,6 +34,7 @@
   const storedCursor = getStorage(cursorKey);
   let cursor = Number(storedCursor);
   let initialized = storedCursor !== null && Number.isFinite(cursor);
+  let recentInitialized = false;
   let unread = readStored(unreadKey, []);
   let recent = [...unread];
   let soundEnabled = getStorage(soundKey) === "true";
@@ -112,7 +113,7 @@
       if (!recent.length) {
         const empty = document.createElement("p");
         empty.className = "notification-empty";
-        empty.textContent = "No new alerts.";
+        empty.textContent = "No alerts yet.";
         items.append(empty);
         return;
       }
@@ -219,12 +220,20 @@
 
   async function poll() {
     try {
-      if (!initialized) {
-        const latest = await fetch("/api/notifications/latest-id").then((response) => response.json());
-        cursor = Number(latest.id) || 0;
-        initialized = true;
-        setStorage(cursorKey, String(cursor));
-        return;
+      if (!recentInitialized) {
+        const recentResponse = await fetch("/api/notifications/recent?limit=30");
+        if (!recentResponse.ok) {
+          throw new Error(`Could not load recent alerts (${recentResponse.status})`);
+        }
+        recent = await recentResponse.json();
+        recentInitialized = true;
+        renderMenus();
+        if (!initialized) {
+          cursor = recent.reduce((latest, event) => Math.max(latest, event.id), 0);
+          initialized = true;
+          setStorage(cursorKey, String(cursor));
+          return;
+        }
       }
 
       const response = await fetch(`/api/notifications?after_id=${cursor}`);
@@ -232,10 +241,13 @@
       const events = await response.json();
       for (const event of events) {
         cursor = Math.max(cursor, event.id);
-        recent.push(event);
+        if (!recent.some((item) => item.id === event.id)) recent.push(event);
         if (alertKeys[event.event_type]) {
-          unread.push(event);
-          if (shouldAlert(event)) alertFor(event);
+          const isNewAlert = !unread.some((item) => item.id === event.id);
+          if (isNewAlert) {
+            unread.push(event);
+            if (shouldAlert(event)) alertFor(event);
+          }
         }
       }
       recent = recent.slice(-30);
