@@ -1,5 +1,5 @@
 """
-Estonian MFA booking monitor - v8.2 (v6.2 CAPTCHA Solver Restored, Staggered Sprint, Zero-Portal-Hit Follower Standby, Auto-Context Reset)
+Estonian MFA booking monitor - v8.3 (100ms Settle + Session-Bound CAPTCHA Refresh, Staggered Sprint, Zero-Portal-Hit Follower Standby, Auto-Context Reset)
 """
 import os, re, sys, threading, time, requests
 from twocaptcha import TwoCaptcha
@@ -507,6 +507,13 @@ def wait_for_dates_on_page3(page, deadline=None):
 def autofill_flow(page, service_label, deadline=None):
     ensure_profile_running()
     page.locator("#broneering_toiming").select_option(label=service_label)
+    page.wait_for_timeout(100)
+
+    # Refresh CAPTCHA once after dropdown AJAX settles so the token matches the active session
+    refresh_btn = page.get_by_role("button", name=re.compile("Uuenda|refresh|reload", re.I))
+    if refresh_btn.count() > 0:
+        refresh_btn.first.click()
+        page.wait_for_timeout(800)
 
     # Page 1 -> 2Captcha -> Screenshot -> Next -> Verify Page 2 advance (up to 3 tries)
     success = False
