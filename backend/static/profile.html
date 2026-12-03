@@ -155,6 +155,7 @@
                 </select>
               </label>
               <button id="replay-export" class="button button-secondary" type="button" disabled>Export CSV</button>
+              <button id="clear-replay" class="button button-danger" type="button">Clear replay</button>
             </div>
           </div>
           <input id="replay-position" class="replay-position" type="range" min="0" max="0" value="0" disabled aria-label="Replay event position">
@@ -169,7 +170,10 @@
               <p class="eyebrow">PRIVATE CAPTURES</p>
               <h2>Screenshots</h2>
             </div>
-            <span class="placeholder-label" id="screenshot-count">0 captures</span>
+            <div class="gallery-heading-actions">
+              <span class="placeholder-label" id="screenshot-count">0 captures</span>
+              <button id="clear-screenshots" class="button button-danger" type="button">Clear images</button>
+            </div>
           </div>
           <p class="gallery-notice">Runner screenshots are stored by this backend. Keep the dashboard and image URLs on a trusted private network.</p>
           <div id="screenshot-grid" class="screenshot-grid"></div>

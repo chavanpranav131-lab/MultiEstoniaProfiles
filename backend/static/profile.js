@@ -560,6 +560,81 @@ async function refreshRuns() {
   }
 }
 
+async function clearReplay() {
+  const confirmed = await confirmAction({
+    title: "Permanently clear run replay?",
+    message: "This permanently deletes this profile's recorded runs and replay events. Availability history and screenshots will be kept.",
+    checklist: [
+      ["Profile", profile ? `${profile.first_name} ${profile.surname} (${profileId})` : profileId],
+      ["Action", "Delete all run replay records and events"],
+    ],
+    acceptText: "Clear replay",
+    danger: true,
+  });
+  if (!confirmed) return;
+
+  const clearButton = document.querySelector("#clear-replay");
+  clearButton.disabled = true;
+  try {
+    const result = await api(
+      `/api/profiles/${encodeURIComponent(profileId)}/runs`,
+      { method: "DELETE" },
+    );
+    stopReplay();
+    window.profileRuns = [];
+    selectedRun = null;
+    lastRunsFingerprint = "";
+    await refreshRuns();
+    showToast(
+      `Cleared ${result.deleted_run_count} runs and ${result.deleted_event_count} replay events.`,
+    );
+  } catch (error) {
+    showToast(`Could not clear run replay: ${error.message}`, "error");
+  } finally {
+    clearButton.disabled = false;
+  }
+}
+
+async function clearScreenshots() {
+  const screenshotCount = profile?.screenshots?.length || 0;
+  if (!screenshotCount) {
+    showToast("There are no images to clear.");
+    return;
+  }
+
+  const confirmed = await confirmAction({
+    title: "Permanently clear all screenshots?",
+    message: "This permanently deletes every screenshot record and stored image for this profile. Run replay and availability history will be kept.",
+    checklist: [
+      ["Profile", profile ? `${profile.first_name} ${profile.surname} (${profileId})` : profileId],
+      ["Images", `${screenshotCount} screenshot${screenshotCount === 1 ? "" : "s"}`],
+    ],
+    acceptText: "Clear images",
+    danger: true,
+  });
+  if (!confirmed) return;
+
+  const clearButton = document.querySelector("#clear-screenshots");
+  clearButton.disabled = true;
+  try {
+    const result = await api(
+      `/api/profiles/${encodeURIComponent(profileId)}/screenshots`,
+      { method: "DELETE" },
+    );
+    if (activeScreenshot) {
+      document.querySelector("#screenshot-dialog").close();
+      activeScreenshot = null;
+    }
+    renderedScreenshotIds = "";
+    await refreshProfile();
+    showToast(`Cleared ${result.deleted_count} screenshots.`);
+  } catch (error) {
+    showToast(`Could not clear screenshots: ${error.message}`, "error");
+  } finally {
+    clearButton.disabled = false;
+  }
+}
+
 async function runAction(action) {
   const path = `/api/${action}/${encodeURIComponent(profile.id)}`;
   try {
@@ -653,6 +728,8 @@ document.querySelector("#replay-speed").addEventListener("change", () => {
   startReplay();
 });
 document.querySelector("#replay-export").addEventListener("click", exportSelectedRun);
+document.querySelector("#clear-replay").addEventListener("click", clearReplay);
+document.querySelector("#clear-screenshots").addEventListener("click", clearScreenshots);
 document.querySelector("#delete-screenshot").addEventListener("click", () => {
   if (activeScreenshot) deleteScreenshot(activeScreenshot);
 });

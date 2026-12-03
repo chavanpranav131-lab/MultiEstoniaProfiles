@@ -951,6 +951,111 @@ def clear_profile_notifications(
     return {"deleted_count": deleted_count}
 
 
+@app.delete("/api/profiles/{profile_id}/runs")
+def clear_profile_runs(
+    profile_id: str,
+    _: DashboardSession = Depends(require_dashboard),
+    db: Session = Depends(get_db),
+):
+    profile_exists = db.query(Profile.id).filter(Profile.id == profile_id).first()
+    if not profile_exists:
+        raise HTTPException(status_code=404, detail="Profile not found")
+
+    run_ids = [
+        row[0]
+        for row in db.query(ProfileRun.run_id)
+        .filter(ProfileRun.profile_id == profile_id)
+        .all()
+    ]
+    if not run_ids:
+        return {"deleted_run_count": 0, "deleted_event_count": 0}
+
+    deleted_event_count = (
+        db.query(ProfileRunEvent)
+        .filter(ProfileRunEvent.run_id.in_(run_ids))
+        .delete(synchronize_session=False)
+    )
+    db.query(AvailabilityObservation).filter(
+        AvailabilityObservation.profile_id == profile_id,
+        AvailabilityObservation.run_id.in_(run_ids),
+    ).update(
+        {AvailabilityObservation.run_id: None},
+        synchronize_session=False,
+    )
+    deleted_run_count = (
+        db.query(ProfileRun)
+        .filter(ProfileRun.run_id.in_(run_ids))
+        .delete(synchronize_session=False)
+    )
+    db.commit()
+    return {
+        "deleted_run_count": deleted_run_count,
+        "deleted_event_count": deleted_event_count,
+    }
+
+
+@app.delete("/api/profiles/{profile_id}/screenshots")
+async def clear_profile_screenshots(
+    profile_id: str,
+    _: DashboardSession = Depends(require_dashboard),
+    db: Session = Depends(get_db),
+):
+    profile = db.query(Profile).filter(Profile.id == profile_id).first()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Profile not found")
+
+    screenshots = (
+        db.query(ProfileScreenshot)
+        .filter(ProfileScreenshot.profile_id == profile_id)
+        .all()
+    )
+    for screenshot in screenshots:
+        if not screenshot.cloudinary_public_id:
+            continue
+        try:
+            await run_in_threadpool(
+                cloudinary_destroy,
+                screenshot.cloudinary_public_id,
+            )
+        except HTTPException:
+            raise
+        except (cloudinary.exceptions.Error, RuntimeError) as exc:
+            logger.exception(
+                "Cloudinary deletion failed while clearing screenshots for profile %s",
+                profile_id,
+            )
+            raise HTTPException(
+                status_code=502,
+                detail="A Cloudinary screenshot could not be deleted; no screenshot records were cleared. Retry later.",
+            ) from exc
+
+    deleted_count = (
+        db.query(ProfileScreenshot)
+        .filter(ProfileScreenshot.profile_id == profile_id)
+        .delete(synchronize_session=False)
+    )
+    db.commit()
+
+    screenshot_dir = profile_upload_dir(profile_id)
+    try:
+        shutil.rmtree(screenshot_dir)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        logger.exception(
+            "Local screenshot directory deletion failed for profile %s",
+            profile_id,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "Screenshot records were cleared, but local image files "
+                "could not all be removed."
+            ),
+        ) from exc
+    return {"deleted_count": deleted_count}
+
+
 @app.get("/api/notifications", response_model=list[ProfileNotificationResponse])
 def list_notifications(
     after_id: int = Query(default=0, ge=0),
