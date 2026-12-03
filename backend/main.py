@@ -10,8 +10,9 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from email.utils import parseaddr
+from io import BytesIO
 from pathlib import Path
-from typing import Optional
+from typing import BinaryIO, Optional
 from urllib.parse import quote, unquote, urlsplit
 
 import cloudinary
@@ -21,10 +22,10 @@ import httpx
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse
-from starlette.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, inspect, text
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from dashboard_auth import (
     PASSWORD_HASH_ENV,
@@ -91,6 +92,7 @@ app = FastAPI(
 )
 
 UPLOAD_DIR = Path(__file__).parent / "uploads"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -303,7 +305,7 @@ def configure_cloudinary() -> None:
     )
 
 
-def cloudinary_upload(file_obj, profile_id: str, stage: str) -> dict:
+def cloudinary_upload(file_obj: BinaryIO, profile_id: str, stage: str) -> dict:
     configure_cloudinary()
     result = cloudinary.uploader.upload(
         file_obj,
@@ -313,8 +315,16 @@ def cloudinary_upload(file_obj, profile_id: str, stage: str) -> dict:
         overwrite=False,
         unique_filename=False,
     )
-    if not result.get("secure_url") or not result.get("public_id"):
-        raise RuntimeError("Cloudinary upload response did not include secure_url and public_id")
+    secure_url = result.get("secure_url")
+    public_id = result.get("public_id")
+    parsed_url = urlsplit(secure_url or "")
+    if (
+        not secure_url
+        or parsed_url.scheme != "https"
+        or parsed_url.hostname != "res.cloudinary.com"
+        or not public_id
+    ):
+        raise RuntimeError("Cloudinary upload response did not include a valid secure URL and public ID")
     return result
 
 
@@ -326,13 +336,20 @@ def cloudinary_destroy(public_id: str) -> None:
         invalidate=True,
     )
     if result.get("result") not in {"ok", "not found"}:
-        raise RuntimeError(f"Cloudinary image deletion failed: {result.get('result', 'unknown result')}")
+        raise RuntimeError(
+            f"Cloudinary image deletion failed: {result.get('result', 'unknown result')}"
+        )
 
 
 def screenshot_image_for_report(screenshot: ProfileScreenshot) -> Optional[bytes]:
     if screenshot.cloudinary_public_id:
         parsed_url = urlsplit(screenshot.image_url)
-        if parsed_url.scheme != "https" or parsed_url.hostname != "res.cloudinary.com":
+        if (
+            parsed_url.scheme != "https"
+            or parsed_url.hostname != "res.cloudinary.com"
+            or parsed_url.username is not None
+            or parsed_url.password is not None
+        ):
             raise HTTPException(
                 status_code=500,
                 detail="Stored Cloudinary screenshot URL is invalid",
@@ -365,7 +382,10 @@ def screenshot_image_for_report(screenshot: ProfileScreenshot) -> Optional[bytes
                     chunks.append(chunk)
                 return b"".join(chunks)
         except httpx.HTTPError as exc:
-            logger.exception("Could not retrieve Cloudinary screenshot %s for PDF report", screenshot.id)
+            logger.exception(
+                "Could not retrieve Cloudinary screenshot %s for PDF report",
+                screenshot.id,
+            )
             raise HTTPException(
                 status_code=502,
                 detail="A Cloudinary screenshot could not be downloaded for the PDF report.",
@@ -536,6 +556,9 @@ async def upload_profile_screenshot(
     if not profile:
         await photo.close()
         raise HTTPException(status_code=404, detail="Profile not found")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", profile.id):
+        await photo.close()
+        raise HTTPException(status_code=400, detail="Invalid profile ID")
     if photo.content_type != "image/png":
         await photo.close()
         raise HTTPException(status_code=415, detail="Only PNG screenshots are accepted")
@@ -544,12 +567,13 @@ async def upload_profile_screenshot(
         if photo.size is not None and photo.size > MAX_SCREENSHOT_BYTES:
             raise HTTPException(status_code=413, detail="Screenshot exceeds the 10 MB limit")
         if photo.size is None:
-            content_prefix = await photo.read(MAX_SCREENSHOT_BYTES + 1)
-            if len(content_prefix) > MAX_SCREENSHOT_BYTES:
+            photo.file.seek(0, os.SEEK_END)
+            file_size = photo.file.tell()
+            await photo.seek(0)
+            if file_size > MAX_SCREENSHOT_BYTES:
                 raise HTTPException(status_code=413, detail="Screenshot exceeds the 10 MB limit")
-            content_prefix = content_prefix[: len(PNG_SIGNATURE)]
-        else:
-            content_prefix = await photo.read(len(PNG_SIGNATURE))
+
+        content_prefix = await photo.read(len(PNG_SIGNATURE))
         if not content_prefix.startswith(PNG_SIGNATURE):
             raise HTTPException(status_code=415, detail="Uploaded file is not a valid PNG")
         await photo.seek(0)
@@ -563,7 +587,7 @@ async def upload_profile_screenshot(
         )
     except HTTPException:
         raise
-    except cloudinary.exceptions.Error as exc:
+    except (cloudinary.exceptions.Error, RuntimeError) as exc:
         logger.exception("Cloudinary rejected screenshot upload for profile %s", profile.id)
         raise HTTPException(
             status_code=502,
@@ -594,7 +618,10 @@ async def upload_profile_screenshot(
             )
             raise HTTPException(
                 status_code=500,
-                detail="Screenshot metadata could not be saved and the uploaded Cloudinary image could not be cleaned up.",
+                detail=(
+                    "Screenshot metadata could not be saved and the uploaded "
+                    "Cloudinary image could not be cleaned up."
+                ),
             ) from cleanup_exc
         raise
 
@@ -647,16 +674,20 @@ async def delete_profile_screenshot(
 
     if screenshot.cloudinary_public_id:
         try:
-            await run_in_threadpool(cloudinary_destroy, screenshot.cloudinary_public_id)
+            await run_in_threadpool(
+                cloudinary_destroy,
+                screenshot.cloudinary_public_id,
+            )
         except HTTPException:
             raise
         except (cloudinary.exceptions.Error, RuntimeError) as exc:
-            logger.exception(
-                "Cloudinary deletion failed for screenshot %s", screenshot_id
-            )
+            logger.exception("Cloudinary deletion failed for screenshot %s", screenshot_id)
             raise HTTPException(
                 status_code=502,
-                detail="Cloudinary could not delete this image. The screenshot record was kept; retry later.",
+                detail=(
+                    "Cloudinary could not delete this image. "
+                    "The screenshot record was kept; retry later."
+                ),
             ) from exc
         db.delete(screenshot)
         db.commit()
@@ -912,7 +943,6 @@ def profile_report(
     except ImportError as exc:
         raise HTTPException(status_code=503, detail="PDF report support is not installed") from exc
 
-    from io import BytesIO
     from xml.sax.saxutils import escape
 
     buffer = BytesIO()
@@ -1033,7 +1063,7 @@ def profile_report(
         except (OSError, ValueError) as exc:
             raise HTTPException(
                 status_code=500,
-                detail="A stored screenshot could not be read while generating the report",
+                detail="A stored screenshot could not be read while generating the report.",
             ) from exc
         scale = min(document.width / image_width, 145 * mm / image_height)
         image = ReportImage(

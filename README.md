@@ -41,13 +41,12 @@ service's Environment settings. The GitHub token must have Actions read/write
 access to that repository. `GH_WORKFLOW_FILE` and `GH_REF` are optional; they
 default to `check.yml` and `main`. Set the same `API_SECRET` and a publicly
 reachable HTTPS `BACKEND_URL` in the GitHub Actions repository secrets. Redeploy
-after changing environment settings.
-For persistent screenshot uploads, also set `CLOUDINARY_CLOUD_NAME`,
-`CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET` in Render's Environment
-settings. Find these values in the Cloudinary console; keep the API secret
-private and never commit it. The same variables can be added to `backend/.env`
-for local development. Screenshot uploads return a clear service error until
-all three variables are configured.
+after changing environment settings. For persistent screenshot storage, set
+`CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET` in
+Render's Environment settings. Find these values in your Cloudinary console;
+keep the API secret private and never commit it. The same variables can be
+added to `backend/.env` for local development. Screenshot uploads return a
+service error until all three variables are configured.
 
 Runs are serialized per profile and can run concurrently across different
 profiles. Each runner checks the backend at startup and about once per minute;
