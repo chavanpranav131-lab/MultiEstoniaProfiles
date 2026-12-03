@@ -1,7 +1,7 @@
 """
-Estonian MFA booking monitor - v7.4 (SessionExpired Separation, Deadline Preserved, Verified Page 3 Markers)
+Estonian MFA booking monitor - v7.7 (Staggered Sprint, Zero-Portal-Hit Follower Standby, Auto-Context Reset, Async Uploads)
 """
-import os, re, sys, time, requests
+import os, re, sys, threading, time, requests
 from twocaptcha import TwoCaptcha
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_playwright
 
@@ -25,13 +25,15 @@ API = f"https://api.telegram.org/bot{TOKEN}"
 OUT = "debug"
 os.makedirs(OUT, exist_ok=True)
 
-solver = TwoCaptcha(TWOCAPTCHA_API_KEY)
+# Fast 2-second polling on 2Captcha results
+solver = TwoCaptcha(TWOCAPTCHA_API_KEY, pollingInterval=2)
 
 PROFILE = {}
 LAST_PROFILE_CHECK = 0.0
 ROLE = "MASTER"
 DATES_OPEN = False
 telegram_failed = False
+upload_threads = []
 
 
 class MonitoringStopped(Exception):
@@ -52,6 +54,12 @@ class FollowerStandby(Exception):
 
 def backend_headers():
     return {"Authorization": f"Bearer {API_SECRET}"}
+
+
+def profile_stagger_seconds() -> float:
+    digits = re.sub(r"\D", "", PROFILE_ID)
+    idx = int(digits) if digits else sum(ord(c) for c in PROFILE_ID)
+    return float((idx % 5) * 2.0)
 
 
 def load_backend_profile():
@@ -142,24 +150,29 @@ def report_empty_page3():
 
 
 def broadcast_dates_open():
-    try:
-        response = requests.post(
-            f"{BACKEND_URL}/api/city/dates-open",
-            headers=backend_headers(),
-            json={
-                "city": CITY,
-                "service_match": SERVICE_MATCH,
-                "profile_id": PROFILE_ID,
-            },
-            timeout=10,
-        )
-        response.raise_for_status()
-        print(
-            f"[{time.strftime('%H:%M:%S')}] Broadcast dates-open signal "
-            f"for {CITY} / {SERVICE_MATCH}."
-        )
-    except requests.RequestException as exc:
-        print(f"Could not broadcast available dates: {exc}")
+    def _send():
+        try:
+            response = requests.post(
+                f"{BACKEND_URL}/api/city/dates-open",
+                headers=backend_headers(),
+                json={
+                    "city": CITY,
+                    "service_match": SERVICE_MATCH,
+                    "profile_id": PROFILE_ID,
+                },
+                timeout=10,
+            )
+            response.raise_for_status()
+            print(
+                f"[{time.strftime('%H:%M:%S')}] Broadcast dates-open signal "
+                f"for {CITY} / {SERVICE_MATCH}."
+            )
+        except Exception as exc:
+            print(f"Could not broadcast available dates: {exc}")
+
+    t = threading.Thread(target=_send, daemon=True)
+    t.start()
+    upload_threads.append(t)
 
 
 def update_backend_status(
@@ -211,10 +224,15 @@ def notify(msg):
             telegram_failed = True
 
 
-def send_photo(data: bytes, caption: str, stage: str = "general"):
+def _upload_photo_worker(data: bytes, caption: str, stage: str):
     for cid in CHAT_IDS:
         try:
-            requests.post(f"{API}/sendPhoto", data={"chat_id": cid, "caption": caption[:1000]}, files={"photo": ("img.png", data)}, timeout=60)
+            requests.post(
+                f"{API}/sendPhoto",
+                data={"chat_id": cid, "caption": caption[:1000]},
+                files={"photo": ("img.png", data)},
+                timeout=60,
+            )
         except Exception as e:
             print("sendPhoto error:", e)
 
@@ -231,8 +249,34 @@ def send_photo(data: bytes, caption: str, stage: str = "general"):
             timeout=60,
         )
         response.raise_for_status()
-    except requests.RequestException as exc:
+    except Exception as exc:
         print(f"Backend screenshot upload failed: {exc}")
+
+
+def send_photo(data: bytes, caption: str, stage: str = "general", blocking: bool = False):
+    if blocking:
+        _upload_photo_worker(data, caption, stage)
+        return
+    t = threading.Thread(target=_upload_photo_worker, args=(data, caption, stage), daemon=True)
+    t.start()
+    upload_threads.append(t)
+
+
+def create_fast_context(browser):
+    context = browser.new_context(viewport={"width": 1280, "height": 1600})
+    page = context.new_page()
+
+    def handle_route(route):
+        req = route.request
+        if req.resource_type in ("font", "media"):
+            route.abort()
+        elif req.resource_type == "image" and "captcha" not in req.url.lower():
+            route.abort()
+        else:
+            route.continue_()
+
+    page.route("**/*", handle_route)
+    return context, page
 
 
 def get_services(page, city):
@@ -249,11 +293,11 @@ def get_services(page, city):
     try:
         with page.expect_response(lambda r: "broneering" in r.url and r.status == 200, timeout=5000):
             sel.select_option(label=label)
-        page.wait_for_timeout(150)
+        page.wait_for_timeout(120)
     except Exception:
         sel.select_option(label=label)
         for _ in range(12):
-            page.wait_for_timeout(250)
+            page.wait_for_timeout(200)
             opts = [o.strip() for o in page.locator("#broneering_toiming option").all_inner_texts()]
             if [o for o in opts if o]:
                 break
@@ -311,8 +355,8 @@ def captcha_image(page):
 
 def solve_captcha_with_2captcha(page, stage):
     try:
-        page.wait_for_timeout(1000)
         img_el = captcha_image(page)
+        img_el.wait_for(state="visible", timeout=8000)
         captcha_path = f"{OUT}/captcha_{stage}.png"
         img_el.screenshot(path=captcha_path)
 
@@ -338,6 +382,7 @@ def solve_captcha_with_2captcha(page, stage):
             refresh_btn = page.get_by_role("button", name=re.compile("Uuenda|refresh|reload", re.I))
             if refresh_btn.count() > 0:
                 refresh_btn.first.click()
+                page.wait_for_timeout(400)
     except Exception as e:
         print(f"2Captcha error on {stage}: {e}")
     return None
@@ -346,7 +391,7 @@ def solve_captcha_with_2captcha(page, stage):
 def click_next(page, name_pat="next page|book the appointment"):
     page.get_by_role("button", name=re.compile(name_pat, re.I)).first.click()
     page.wait_for_load_state("domcontentloaded")
-    page.wait_for_timeout(1500)
+    page.wait_for_timeout(600)
 
 
 def is_page3_ready(page):
@@ -396,7 +441,7 @@ def pick_first_slot(page, max_forward_months=3):
                 if nxt.count() > 0 and nxt.first.is_visible():
                     print(f"No dates in current month view (offset +{month_offset}); advancing to next month...")
                     nxt.first.click()
-                    page.wait_for_timeout(800)
+                    page.wait_for_timeout(350)
                     clicked_next = True
                     break
             if not clicked_next:
@@ -408,8 +453,11 @@ def pick_first_slot(page, max_forward_months=3):
             f"No selectable calendar dates were available across the current + next {max_forward_months} months."
         )
 
-    page.wait_for_timeout(1500)
     times = page.locator("input[type=checkbox]:not([disabled]):not(:checked)")
+    try:
+        times.first.wait_for(state="visible", timeout=3000)
+    except Exception:
+        pass
     if times.count() == 0:
         raise NoDatesAvailable("Date selected, but no free time slots were available.")
     times.first.check()
@@ -421,7 +469,6 @@ def wait_for_dates_on_page3(page, deadline=None):
     while True:
         ensure_profile_running()
 
-        # Check Page 3 marker after page render so session redirects are distinguished from empty calendars
         if not is_page3_ready(page):
             raise SessionExpired(
                 "Session expired or redirected away from Page 3; returning to monitor to re-authenticate."
@@ -437,7 +484,7 @@ def wait_for_dates_on_page3(page, deadline=None):
                 reported_empty = True
                 if ROLE == "FOLLOWER" and not DATES_OPEN:
                     raise FollowerStandby(
-                        "Another runner is monitoring Page 3; switching to Page 1 standby."
+                        "Another runner is monitoring Page 3; switching to backend-only standby."
                     )
             if deadline is not None and time.time() >= deadline:
                 raise NoDatesAvailable(
@@ -458,12 +505,12 @@ def wait_for_dates_on_page3(page, deadline=None):
                     "Polling Page 3 directly without another CAPTCHA solve."
                 )
                 last_page3_notice = time.time()
-            page.wait_for_timeout(3000)
+            page.wait_for_timeout(4000)
             try:
                 page.reload(wait_until="domcontentloaded", timeout=40000)
             except PlaywrightTimeoutError as error:
                 print(f"Page 3 reload timed out; retrying: {error}")
-            page.wait_for_timeout(1500)
+            page.wait_for_timeout(800)
 
 
 def autofill_flow(page, service_label, deadline=None):
@@ -497,7 +544,6 @@ def autofill_flow(page, service_label, deadline=None):
 
         ensure_profile_running()
         click_next(page, "next page")
-        page.wait_for_timeout(2000)
 
         is_page2 = page.locator("input[type='text'], input[type='email'], input[type='tel'], input:not([type])").count() >= 3
         if is_page2:
@@ -593,7 +639,7 @@ def autofill_flow(page, service_label, deadline=None):
 
         ensure_profile_running()
         click_next(page, "book the appointment")
-        page.wait_for_timeout(2000)
+        page.wait_for_timeout(1200)
 
         body_text = page.inner_text("body").lower()
         has_confirmation = any(w in body_text for w in ("booked", "confirmation", "success"))
@@ -642,6 +688,7 @@ def autofill_flow(page, service_label, deadline=None):
         page.screenshot(full_page=True),
         "CONFIRMED: Final booking confirmation page",
         stage="confirmed",
+        blocking=True,
     )
     body = page.inner_text("body")[:600].replace("\n", " ")
     notify(f"Booking submitted automatically via 2Captcha! Page says: {body}")
@@ -687,6 +734,12 @@ def main():
     if TEST_MODE:
         notify("TEST: the bot can post here.")
 
+    # Stagger concurrent runners by 0s..8s to avoid simultaneous burst throttling
+    stagger = profile_stagger_seconds()
+    if stagger > 0 and not TEST_MODE:
+        print(f"Staggering startup for profile {PROFILE_ID} by {stagger:.1f}s...")
+        time.sleep(stagger)
+
     start = time.time()
     last_availability_report = 0.0
     last_no_dates_notice = 0.0
@@ -695,13 +748,31 @@ def main():
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        page = browser.new_page(viewport={"width": 1280, "height": 1600})
+        context, page = create_fast_context(browser)
 
         while True:
             t0 = time.time()
             follower_standby = False
             try:
                 ensure_profile_running()
+
+                # Zero-portal-hit Follower standby: poll backend signal without hitting broneering.mfa.ee
+                if AUTOFILL and not TEST_MODE:
+                    check_city_signal()
+                    if ROLE == "FOLLOWER" and not DATES_OPEN:
+                        follower_standby = True
+                        stamp = time.strftime("%H:%M:%S")
+                        if time.time() - last_follower_notice >= 60:
+                            print(
+                                f"[{stamp}] Standby as FOLLOWER for "
+                                f"{CITY} / {SERVICE_MATCH} (0 portal hits, 0 CAPTCHAs)."
+                            )
+                            last_follower_notice = time.time()
+                        if time.time() - start + 1.5 > LOOP_SECONDS:
+                            break
+                        time.sleep(1.5)
+                        continue
+
                 if not load_page(page):
                     load_fails += 1
                     print("site did not load, fail count", load_fails)
@@ -711,14 +782,22 @@ def main():
                             event_type="ERROR",
                             message="Appointment site did not load after three attempts.",
                         )
+                    # Reset browser context & back off to clear rate-limit blocks
+                    try:
+                        page.close()
+                        context.close()
+                    except Exception:
+                        pass
+                    context, page = create_fast_context(browser)
+                    backoff = min(30.0, 10.0 * load_fails)
+                    print(f"Reset browser context; backing off {backoff:.0f}s before retry...")
+                    time.sleep(backoff)
+                    continue
                 else:
                     load_fails = 0
                     services = get_services(page, CITY)
                     stamp = time.strftime("%H:%M:%S")
                     print(f"[{stamp}] {CITY} services:", services)
-                    if AUTOFILL and not TEST_MODE:
-                        check_city_signal()
-                        follower_standby = ROLE == "FOLLOWER" and not DATES_OPEN
                     if (
                         services is not None
                         and time.monotonic() - last_availability_report >= 60
@@ -753,14 +832,6 @@ def main():
                                 if time.time() - last_no_dates_notice > REALERT:
                                     notify(f"Slots exist in {CITY} but none match '{SERVICE_MATCH}'.")
                                     last_no_dates_notice = time.time()
-                            elif ROLE == "FOLLOWER" and not DATES_OPEN:
-                                follower_standby = True
-                                if time.time() - last_follower_notice >= 60:
-                                    print(
-                                        f"[{stamp}] Standby as FOLLOWER for "
-                                        f"{CITY} / {SERVICE_MATCH}; waiting for the master signal."
-                                    )
-                                    last_follower_notice = time.time()
                             else:
                                 try:
                                     if autofill_flow(
@@ -832,9 +903,16 @@ def main():
                 break
             if time.time() - start + INTERVAL > LOOP_SECONDS:
                 break
-            wait_interval = 2.0 if follower_standby else INTERVAL
+            wait_interval = 1.5 if follower_standby else INTERVAL
             time.sleep(max(1.0, wait_interval - (time.time() - t0)))
 
+        for t in upload_threads:
+            t.join(timeout=15)
+        try:
+            page.close()
+            context.close()
+        except Exception:
+            pass
         browser.close()
 
     if telegram_failed:
