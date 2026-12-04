@@ -1,5 +1,5 @@
 """
-Estonian MFA booking monitor - v8.3 (100ms Settle + Session-Bound CAPTCHA Refresh, Staggered Sprint, Zero-Portal-Hit Follower Standby, Auto-Context Reset)
+Estonian MFA booking monitor - v9.1 (Sub-Second Slot Capture: Pre-Filled Note, AJAX Calendar Polling, Pre-Solved Page 3 2Captcha, Single Page 3 Screenshot)
 """
 import os, re, sys, threading, time, requests
 from collections import deque
@@ -26,7 +26,7 @@ API = f"https://api.telegram.org/bot{TOKEN}"
 OUT = "debug"
 os.makedirs(OUT, exist_ok=True)
 
-solver = TwoCaptcha(TWOCAPTCHA_API_KEY)
+solver = TwoCaptcha(TWOCAPTCHA_API_KEY, pollingInterval=1)
 
 PROFILE = {}
 LAST_PROFILE_CHECK = 0.0
@@ -350,7 +350,7 @@ def get_services(page, city):
     try:
         with page.expect_response(lambda r: "broneering" in r.url and r.status == 200, timeout=5000):
             sel.select_option(label=label)
-        page.wait_for_timeout(120)
+        page.wait_for_timeout(100)
     except Exception:
         sel.select_option(label=label)
         for _ in range(12):
@@ -410,18 +410,30 @@ def captcha_image(page):
     return loc.first
 
 
-def solve_captcha_with_2captcha(page, stage):
+def solve_captcha_bytes_with_2captcha(png_bytes: bytes, stage: str):
+    captcha_path = f"{OUT}/captcha_{PROFILE_ID}_{stage}_{int(time.time() * 1000)}.png"
+    with open(captcha_path, "wb") as f:
+        f.write(png_bytes)
     try:
-        page.wait_for_timeout(1000)
-        img_el = captcha_image(page)
-        captcha_path = f"{OUT}/captcha_{PROFILE_ID}_{stage}.png"
-        img_el.screenshot(path=captcha_path)
-
         result = solver.normal(captcha_path, caseSensitive=1)
-        captcha_text = result.get("code", "").strip()
-        captcha_id = result.get("captchaId")
+        code = result.get("code", "").strip()
+        cid = result.get("captchaId")
+        print(f"[{stage}] 2Captcha solved text: '{code}' (ID: {cid})")
+        return code, cid
+    finally:
+        try:
+            os.remove(captcha_path)
+        except OSError:
+            pass
 
-        print(f"[{stage}] 2Captcha solved text: '{captcha_text}' (ID: {captcha_id})")
+
+def solve_captcha_with_2captcha(page, stage, settle_ms=1000):
+    try:
+        if settle_ms > 0:
+            page.wait_for_timeout(settle_ms)
+        img_el = captcha_image(page)
+        png_bytes = img_el.screenshot()
+        captcha_text, captcha_id = solve_captcha_bytes_with_2captcha(png_bytes, stage)
 
         if len(captcha_text) >= 3:
             captcha_input(page).fill(captcha_text)
@@ -440,21 +452,29 @@ def solve_captcha_with_2captcha(page, stage):
     return None
 
 
-def click_next(page, name_pat="next page|book the appointment"):
+def click_next(page, name_pat="next page|book the appointment", wait_ms=1500):
     page.get_by_role("button", name=re.compile(name_pat, re.I)).first.click()
     page.wait_for_load_state("domcontentloaded")
-    page.wait_for_timeout(1500)
+    if wait_ms > 0:
+        page.wait_for_timeout(wait_ms)
 
 
 def is_page3_ready(page):
-    """
-    Verified against live no-dates Page 3 screenshot:
-    #broneering_esindus is absent and the 'Book the appointment' button is visible.
-    """
     if page.locator("#broneering_esindus").count() > 0 and page.locator("#broneering_esindus").first.is_visible():
         return False
     book_btn = page.get_by_role("button", name=re.compile("book the appointment", re.I))
     return book_btn.count() > 0 and book_btn.first.is_visible()
+
+
+def fill_page3_note(page):
+    try:
+        note = page.get_by_label(re.compile("specifying information", re.I))
+        if note.count() == 0:
+            note = page.locator("textarea")
+        if note.count() > 0 and not note.first.input_value().strip():
+            note.first.fill(NOTE_TEXT[:250])
+    except Exception:
+        pass
 
 
 def pick_first_slot(page, max_forward_months=3):
@@ -491,13 +511,11 @@ def pick_first_slot(page, max_forward_months=3):
             for ns in next_month_selectors:
                 nxt = page.locator(ns)
                 if nxt.count() > 0 and nxt.first.is_visible():
-                    print(f"No dates in current month view (offset +{month_offset}); advancing to next month...")
                     nxt.first.click()
-                    page.wait_for_timeout(350)
+                    page.wait_for_timeout(180)
                     clicked_next = True
                     break
             if not clicked_next:
-                print("Next-month navigation button not found or disabled.")
                 break
 
     if not found_day:
@@ -505,16 +523,56 @@ def pick_first_slot(page, max_forward_months=3):
             f"No selectable calendar dates were available across the current + next {max_forward_months} months."
         )
 
-    page.wait_for_timeout(1500)
     times = page.locator("input[type=checkbox]:not([disabled]):not(:checked)")
+    try:
+        times.first.wait_for(state="visible", timeout=2500)
+    except Exception:
+        pass
     if times.count() == 0:
         raise NoDatesAvailable("Date selected, but no free time slots were available.")
     times.first.check()
 
 
 def wait_for_dates_on_page3(page, deadline=None):
+    """
+    Polls Page 3 calendar fast (~1.0s) via AJAX month toggle while pre-solving the Page 3 2Captcha
+    in a background thread so submission takes < 0.5s with zero 2Captcha wait when a slot opens.
+    """
     last_page3_notice = 0.0
     reported_empty = False
+    pre_solved = {"code": None, "id": None, "src": None, "solving": False}
+    pre_lock = threading.Lock()
+
+    def start_presolve():
+        try:
+            img_el = captcha_image(page)
+            src = img_el.get_attribute("src") or ""
+            with pre_lock:
+                if pre_solved["solving"] or (pre_solved["code"] and pre_solved["src"] == src):
+                    return
+                pre_solved["solving"] = True
+            png_bytes = img_el.screenshot()
+
+            def _worker():
+                try:
+                    code, cid = solve_captcha_bytes_with_2captcha(png_bytes, "page3_presolve")
+                    with pre_lock:
+                        if len(code) >= 3:
+                            pre_solved["code"] = code
+                            pre_solved["id"] = cid
+                            pre_solved["src"] = src
+                except Exception as exc:
+                    print(f"Pre-solve error: {exc}")
+                finally:
+                    with pre_lock:
+                        pre_solved["solving"] = False
+
+            threading.Thread(target=_worker, daemon=True).start()
+        except Exception:
+            pass
+
+    last_full_reload = time.monotonic()
+
     while True:
         ensure_profile_running()
 
@@ -523,9 +581,15 @@ def wait_for_dates_on_page3(page, deadline=None):
                 "Session expired or redirected away from Page 3; returning to monitor to re-authenticate."
             )
 
+        # Pre-fill note immediately while waiting so zero time is wasted when a slot appears
+        fill_page3_note(page)
+
         try:
             pick_first_slot(page, max_forward_months=3)
-            return
+            with pre_lock:
+                if pre_solved["code"]:
+                    return {"code": pre_solved["code"], "id": pre_solved["id"]}
+            return None
         except NoDatesAvailable as no_dates:
             if not reported_empty:
                 report_empty_page3()
@@ -539,27 +603,46 @@ def wait_for_dates_on_page3(page, deadline=None):
                 raise NoDatesAvailable(
                     f"{no_dates} Workflow window ended; the next run will check again."
                 ) from no_dates
+
+            # Pre-solve the Page 3 CAPTCHA via 2Captcha in the background while waiting
+            start_presolve()
+
             stamp = time.strftime("%H:%M:%S")
-            print(f"[{stamp}] {no_dates} Reloading Page 3 without another CAPTCHA solve.")
             if time.time() - last_page3_notice > REALERT:
                 update_backend_status(
                     "RUNNING",
                     event_type="NO_DATES_YET",
                     message=(
-                        f"{no_dates} Polling Page 3 directly without spending CAPTCHA credits."
+                        f"{no_dates} Polling Page 3 directly with pre-solved CAPTCHA armed."
                     ),
                 )
                 notify(
                     f"Estonia {CITY}: {no_dates} "
-                    "Polling Page 3 directly without another CAPTCHA solve."
+                    "Polling Page 3 directly with pre-solved CAPTCHA armed."
                 )
                 last_page3_notice = time.time()
-            page.wait_for_timeout(4000)
-            try:
-                page.reload(wait_until="domcontentloaded", timeout=40000)
-            except PlaywrightTimeoutError as error:
-                print(f"Page 3 reload timed out; retrying: {error}")
-            page.wait_for_timeout(800)
+
+            # Reset calendar view via AJAX (<) without invalidating CAPTCHA;
+            # full page reload every 45s keeps the server session alive.
+            if time.monotonic() - last_full_reload >= 45.0:
+                print(f"[{stamp}] Keep-alive Page 3 reload...")
+                with pre_lock:
+                    pre_solved["code"] = None
+                    pre_solved["id"] = None
+                    pre_solved["src"] = None
+                try:
+                    page.reload(wait_until="domcontentloaded", timeout=40000)
+                except PlaywrightTimeoutError as error:
+                    print(f"Page 3 reload timed out; retrying: {error}")
+                last_full_reload = time.monotonic()
+                page.wait_for_timeout(400)
+            else:
+                prev_btn = page.locator(".flatpickr-prev-month:not(.flatpickr-disabled), .ui-datepicker-prev:not(.ui-state-disabled)")
+                for _ in range(3):
+                    if prev_btn.count() > 0 and prev_btn.first.is_visible():
+                        prev_btn.first.click()
+                        page.wait_for_timeout(100)
+                page.wait_for_timeout(1000)
 
 
 def autofill_flow(page, service_label, deadline=None):
@@ -567,18 +650,21 @@ def autofill_flow(page, service_label, deadline=None):
     page.locator("#broneering_toiming").select_option(label=service_label)
     page.wait_for_timeout(100)
 
-    # Refresh CAPTCHA once after dropdown AJAX settles so the token matches the active session
     refresh_btn = page.get_by_role("button", name=re.compile("Uuenda|refresh|reload", re.I))
     if refresh_btn.count() > 0:
         refresh_btn.first.click()
         page.wait_for_timeout(800)
 
-    # Page 1 -> 2Captcha -> Screenshot -> Next -> Verify Page 2 advance (up to 3 tries)
+    # Page 1 -> 2Captcha -> Next -> Verify Page 2 advance (up to 3 tries)
     success = False
     for attempt in range(1, 4):
         ensure_profile_running()
         print(f"Page 1 CAPTCHA attempt {attempt}/3")
-        captcha_id = solve_captcha_with_2captcha(page, f"page1_attempt_{attempt}")
+        captcha_id = solve_captcha_with_2captcha(
+            page,
+            f"page1_attempt_{attempt}",
+            settle_ms=600,
+        )
         if not captcha_id:
             update_backend_status(
                 "RUNNING",
@@ -586,21 +672,14 @@ def autofill_flow(page, service_label, deadline=None):
                 message=f"Page 1 CAPTCHA solver retry ({attempt}/3).",
             )
             continue
-        update_backend_status(
-            "RUNNING",
-            event_type="CAPTCHA_SOLVED",
-            message=f"Page 1 CAPTCHA solution received ({attempt}/3).",
-        )
 
         send_photo(
-            page.screenshot(full_page=True),
+            page.screenshot(full_page=False),
             f"Page 1 filled by script (attempt {attempt}/3)",
             stage="page1",
         )
 
-        ensure_profile_running()
-        click_next(page, "next page")
-        page.wait_for_timeout(2000)
+        click_next(page, "next page", wait_ms=1200)
 
         is_page2 = page.locator("input[type='text'], input[type='email'], input[type='tel'], input:not([type])").count() >= 3
         if is_page2:
@@ -612,17 +691,12 @@ def autofill_flow(page, service_label, deadline=None):
             break
         else:
             print(f"Page 1 CAPTCHA rejected or didn't advance (attempt {attempt}).")
-            update_backend_status(
-                "RUNNING",
-                event_type="CAPTCHA_RETRY",
-                message=f"Page 1 CAPTCHA was rejected ({attempt}/3).",
-            )
             try:
                 solver.report(captcha_id, False)
             except Exception:
                 pass
             send_photo(
-                page.screenshot(full_page=True),
+                page.screenshot(full_page=False),
                 f"Page 1 CAPTCHA rejected / page did not advance (attempt {attempt}/3). Retrying.",
                 stage="page1_retry",
             )
@@ -641,67 +715,53 @@ def autofill_flow(page, service_label, deadline=None):
         )
         return False
 
-    # Page 2 -> Personal details -> Screenshot
+    # Page 2 -> Personal details -> Next
     try:
         for key, val in PROFILE.items():
-            ensure_profile_running()
             if not val:
                 raise RuntimeError(f"missing profile value for '{key}'")
             fill_field(page, key, val)
         send_photo(
-            page.screenshot(full_page=True),
+            page.screenshot(full_page=False),
             "Page 2 filled by script (2Captcha)",
             stage="page2",
         )
-        ensure_profile_running()
-        click_next(page, "next page")
+        click_next(page, "next page", wait_ms=800)
     except (MonitoringStopped, requests.RequestException):
         raise
     except Exception as e:
-        send_photo(page.screenshot(full_page=True), f"Page 2 Error: {e}", stage="error")
+        send_photo(page.screenshot(full_page=False), f"Page 2 Error: {e}", stage="error")
         raise e
 
-    # Stay on Page 3 while checking for newly opened dates; reloads reuse the session.
-    wait_for_dates_on_page3(page, deadline)
+    # Page 3: Wait for slot (with note pre-filled & CAPTCHA pre-solved via 2Captcha) -> Instant Submit
+    presolved_captcha = wait_for_dates_on_page3(page, deadline)
+    fill_page3_note(page)
 
-    note = page.get_by_label(re.compile("specifying information", re.I))
-    if note.count() == 0:
-        note = page.locator("textarea")
-    note.first.fill(NOTE_TEXT[:250])
-    send_photo(
-        page.screenshot(full_page=True),
-        "Page 3 filled: date, time and note chosen",
-        stage="page3",
-    )
-
-    # Final CAPTCHA loop (up to 3 tries)
     success_final = False
     for attempt in range(1, 4):
-        ensure_profile_running()
         print(f"Final CAPTCHA attempt {attempt}/3")
-        captcha_id = solve_captcha_with_2captcha(page, f"final_attempt_{attempt}")
-        if not captcha_id:
-            update_backend_status(
-                "RUNNING",
-                event_type="CAPTCHA_RETRY",
-                message=f"Final CAPTCHA solver retry ({attempt}/3).",
+        if attempt == 1 and presolved_captcha and presolved_captcha.get("code"):
+            captcha_text = presolved_captcha["code"]
+            captcha_id = presolved_captcha["id"]
+            print(f"[final_attempt_1] Using pre-solved 2Captcha '{captcha_text}' -> 0ms solver wait!")
+            captcha_input(page).fill(captcha_text)
+        else:
+            captcha_id = solve_captcha_with_2captcha(
+                page,
+                f"final_attempt_{attempt}",
+                settle_ms=100,
             )
-            continue
-        update_backend_status(
-            "RUNNING",
-            event_type="CAPTCHA_SOLVED",
-            message=f"Final CAPTCHA solution received ({attempt}/3).",
-        )
+            if not captcha_id:
+                continue
 
+        # Capture viewport screenshot buffer in memory BEFORE clicking submit, upload in background AFTER clicking!
+        pre_submit_shot = page.screenshot(full_page=False)
+        click_next(page, "book the appointment", wait_ms=1000)
         send_photo(
-            page.screenshot(full_page=True),
-            f"Page 3 ready to submit with final CAPTCHA (attempt {attempt}/3)",
+            pre_submit_shot,
+            f"Page 3 submitted: date, note & CAPTCHA filled (attempt {attempt}/3)",
             stage="before_submit",
         )
-
-        ensure_profile_running()
-        click_next(page, "book the appointment")
-        page.wait_for_timeout(2000)
 
         body_text = page.inner_text("body").lower()
         has_confirmation = any(w in body_text for w in ("booked", "confirmation", "success"))
@@ -709,30 +769,45 @@ def autofill_flow(page, service_label, deadline=None):
             page.locator("#broneering_esindus").count() > 0
             and page.locator("#broneering_esindus").first.is_visible()
         )
+        slot_taken = any(
+            w in body_text
+            for w in ("selected choice is invalid", "kohustuslik", "no longer available")
+        )
 
         if has_confirmation:
-            try:
-                solver.report(captcha_id, True)
-            except Exception:
-                pass
+            if captcha_id:
+                try:
+                    solver.report(captcha_id, True)
+                except Exception:
+                    pass
             success_final = True
             break
         elif page1_visible:
             raise SessionExpired(
                 "Session expired during final submission (redirected to Page 1 without confirmation); re-authenticating."
             )
-        else:
-            update_backend_status(
-                "RUNNING",
-                event_type="CAPTCHA_RETRY",
-                message=f"Final CAPTCHA was rejected ({attempt}/3).",
-            )
-            try:
-                solver.report(captcha_id, False)
-            except Exception:
-                pass
+        elif slot_taken:
+            remaining_times = page.locator("input[type=checkbox]:not([disabled]):not(:checked)")
+            if remaining_times.count() > 0:
+                print("Selected time slot was taken; grabbing next available time slot immediately...")
+                remaining_times.first.check()
+                continue
             send_photo(
-                page.screenshot(full_page=True),
+                page.screenshot(full_page=False),
+                "Time slot was taken by another applicant during final submission; resuming search.",
+                stage="slot_taken",
+            )
+            raise NoDatesAvailable(
+                "Time slot was taken by another applicant during final submission."
+            )
+        else:
+            if captcha_id:
+                try:
+                    solver.report(captcha_id, False)
+                except Exception:
+                    pass
+            send_photo(
+                page.screenshot(full_page=False),
                 f"Final CAPTCHA rejected / submission failed (attempt {attempt}/3). Retrying.",
                 stage="final_retry",
             )
@@ -804,7 +879,6 @@ def main():
     if TEST_MODE:
         notify("TEST: the bot can post here.")
 
-    # Stagger concurrent runners by 0s..8s to avoid simultaneous burst throttling
     stagger = profile_stagger_seconds()
     if stagger > 0 and not TEST_MODE:
         print(f"Staggering startup for profile {PROFILE_ID} by {stagger:.1f}s...")
@@ -826,7 +900,6 @@ def main():
             try:
                 ensure_profile_running()
 
-                # Zero-portal-hit Follower standby: poll backend signal without hitting broneering.mfa.ee
                 if AUTOFILL and not TEST_MODE:
                     check_city_signal()
                     if ROLE == "FOLLOWER" and not DATES_OPEN:
@@ -852,7 +925,6 @@ def main():
                             event_type="ERROR",
                             message="Appointment site did not load after three attempts.",
                         )
-                    # Reset browser context & back off to clear rate-limit blocks
                     try:
                         page.close()
                         context.close()
