@@ -1,5 +1,5 @@
 """
-Estonian MFA booking monitor - v9.1 (Sub-Second Slot Capture: Pre-Filled Note, AJAX Calendar Polling, Pre-Solved Page 3 2Captcha, Single Page 3 Screenshot)
+Estonian MFA booking monitor - v10.0 (Maximum Speed All-Active Page 3 Sprint: Pre-Armed 2Captcha, JS Page 2 Fill, 0.55s AJAX Calendar Loop, Post-Click Screenshots)
 """
 import os, re, sys, threading, time, requests
 from collections import deque
@@ -23,7 +23,9 @@ API_SECRET = os.environ["API_SECRET"]
 PROFILE_ID = os.environ["PROFILE_ID"]
 ACTIVE_RUN_ID = os.environ.get("GITHUB_RUN_ID")
 API = f"https://api.telegram.org/bot{TOKEN}"
-OUT = "debug"
+
+# Use RAM-backed /dev/shm on Linux runners for zero-latency CAPTCHA file I/O
+OUT = "/dev/shm/estonia_debug" if os.path.isdir("/dev/shm") else "debug"
 os.makedirs(OUT, exist_ok=True)
 
 solver = TwoCaptcha(TWOCAPTCHA_API_KEY, pollingInterval=1)
@@ -95,18 +97,15 @@ class SessionExpired(Exception):
     pass
 
 
-class FollowerStandby(Exception):
-    pass
-
-
 def backend_headers():
     return {"Authorization": f"Bearer {API_SECRET}"}
 
 
 def profile_stagger_seconds() -> float:
+    # Tight 0.0s..2.0s micro-stagger so all profiles enter concurrently without burst collision
     digits = re.sub(r"\D", "", PROFILE_ID)
     idx = int(digits) if digits else sum(ord(c) for c in PROFILE_ID)
-    return float((idx % 5) * 2.0)
+    return float((idx % 5) * 0.5)
 
 
 def load_backend_profile():
@@ -145,55 +144,6 @@ def ensure_profile_running():
     if not load_backend_profile():
         raise MonitoringStopped(f"Profile {PROFILE_ID} is no longer RUNNING.")
     LAST_PROFILE_CHECK = time.monotonic()
-    update_backend_status("RUNNING")
-
-
-def check_city_signal():
-    global DATES_OPEN, ROLE
-    try:
-        response = requests.get(
-            f"{BACKEND_URL}/api/city/status",
-            headers=backend_headers(),
-            params={
-                "city": CITY,
-                "service_match": SERVICE_MATCH,
-                "profile_id": PROFILE_ID,
-            },
-            timeout=10,
-        )
-        response.raise_for_status()
-    except requests.RequestException as exc:
-        if (
-            isinstance(exc, requests.HTTPError)
-            and exc.response is not None
-            and exc.response.status_code == 409
-        ):
-            raise MonitoringStopped(f"Profile {PROFILE_ID} is no longer RUNNING.") from exc
-        print(f"Could not check city watcher status: {exc}")
-        ROLE = "FOLLOWER"
-        DATES_OPEN = False
-        return
-
-    data = response.json()
-    DATES_OPEN = bool(data.get("dates_open", False))
-    ROLE = data.get("role", ROLE)
-
-
-def report_empty_page3():
-    try:
-        response = requests.post(
-            f"{BACKEND_URL}/api/city/empty-confirmed",
-            headers=backend_headers(),
-            json={
-                "city": CITY,
-                "service_match": SERVICE_MATCH,
-                "profile_id": PROFILE_ID,
-            },
-            timeout=10,
-        )
-        response.raise_for_status()
-    except requests.RequestException as exc:
-        print(f"Could not report empty Page 3: {exc}")
 
 
 def broadcast_dates_open():
@@ -350,11 +300,11 @@ def get_services(page, city):
     try:
         with page.expect_response(lambda r: "broneering" in r.url and r.status == 200, timeout=5000):
             sel.select_option(label=label)
-        page.wait_for_timeout(100)
+        page.wait_for_timeout(60)
     except Exception:
         sel.select_option(label=label)
         for _ in range(12):
-            page.wait_for_timeout(200)
+            page.wait_for_timeout(150)
             opts = [o.strip() for o in page.locator("#broneering_toiming option").all_inner_texts()]
             if [o for o in opts if o]:
                 break
@@ -363,35 +313,39 @@ def get_services(page, city):
     return [o for o in opts if o]
 
 
-def fill_field(page, key, value):
-    key_lower = key.lower()
-    loc = None
+def fill_page2_instant(page, profile_dict):
+    """Populates all 6 Page 2 fields in one ~15ms JS evaluation instead of 6 sequential round-trips."""
+    ordered_values = [
+        str(profile_dict["first name"]),
+        str(profile_dict["surname"]),
+        str(profile_dict["date of birth"]),
+        str(profile_dict["phone"]),
+        str(profile_dict["e-mail"]),
+        str(profile_dict["visa application number"]),
+    ]
+    if any(not v for v in ordered_values):
+        raise RuntimeError("Missing required profile field value for Page 2.")
 
-    inputs = page.locator("input[type='text'], input[type='email'], input[type='tel'], input:not([type])")
-    mapping = {
-        "first name": 0,
-        "surname": 1,
-        "date of birth": 2,
-        "phone": 3,
-        "e-mail": 4,
-        "visa application number": 5
-    }
-    idx = mapping.get(key_lower, -1)
-    if idx >= 0 and inputs.count() > idx:
-        loc = inputs.nth(idx)
-
-    if not loc or loc.count() == 0:
-        loc = page.locator(f"xpath=//label[contains(translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), '{key_lower}')]/following::input[1]")
-
-    if not loc or loc.count() == 0:
-        raise RuntimeError(f"field not found: {key}")
-
-    el = loc.first
-    el.scroll_into_view_if_needed()
-    el.click()
-    el.fill(str(value))
-    if "birth" in key_lower:
-        page.keyboard.press("Escape")
+    filled_count = page.evaluate(
+        """(vals) => {
+            const inputs = Array.from(
+                document.querySelectorAll("input[type='text'], input[type='email'], input[type='tel'], input:not([type])")
+            ).filter(el => el.offsetParent !== null);
+            if (inputs.length < vals.length) return inputs.length;
+            vals.forEach((val, idx) => {
+                const el = inputs[idx];
+                el.focus();
+                el.value = val;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                el.blur();
+            });
+            return vals.length;
+        }""",
+        ordered_values,
+    )
+    if filled_count < len(ordered_values):
+        raise RuntimeError(f"Expected 6 Page 2 inputs, found {filled_count}.")
 
 
 def captcha_input(page):
@@ -408,6 +362,24 @@ def captcha_image(page):
     if loc.count() == 0:
         loc = captcha_input(page).locator("xpath=preceding::img[1]")
     return loc.first
+
+
+def refresh_captcha_fast(page):
+    """Clicks 'Uuenda' and waits only until the new CAPTCHA image pixels finish loading (~150-300ms)."""
+    refresh_btn = page.get_by_role("button", name=re.compile("Uuenda|refresh|reload", re.I))
+    if refresh_btn.count() == 0:
+        return
+    img_el = captcha_image(page)
+    old_src = img_el.get_attribute("src") or ""
+    refresh_btn.first.click()
+    try:
+        page.wait_for_function(
+            """([img, prev]) => img && img.complete && img.naturalWidth > 0 && (img.getAttribute('src') || '') !== prev""",
+            arg=[img_el.element_handle(), old_src],
+            timeout=3000,
+        )
+    except Exception:
+        page.wait_for_timeout(350)
 
 
 def solve_captcha_bytes_with_2captcha(png_bytes: bytes, stage: str):
@@ -427,7 +399,7 @@ def solve_captcha_bytes_with_2captcha(png_bytes: bytes, stage: str):
             pass
 
 
-def solve_captcha_with_2captcha(page, stage, settle_ms=1000):
+def solve_captcha_with_2captcha(page, stage, settle_ms=100):
     try:
         if settle_ms > 0:
             page.wait_for_timeout(settle_ms)
@@ -444,15 +416,13 @@ def solve_captcha_with_2captcha(page, stage, settle_ms=1000):
                     solver.report(captcha_id, False)
                 except Exception:
                     pass
-            refresh_btn = page.get_by_role("button", name=re.compile("Uuenda|refresh|reload", re.I))
-            if refresh_btn.count() > 0:
-                refresh_btn.first.click()
+            refresh_captcha_fast(page)
     except Exception as e:
         print(f"2Captcha error on {stage}: {e}")
     return None
 
 
-def click_next(page, name_pat="next page|book the appointment", wait_ms=1500):
+def click_next(page, name_pat="next page|book the appointment", wait_ms=600):
     page.get_by_role("button", name=re.compile(name_pat, re.I)).first.click()
     page.wait_for_load_state("domcontentloaded")
     if wait_ms > 0:
@@ -477,7 +447,8 @@ def fill_page3_note(page):
         pass
 
 
-def pick_first_slot(page, max_forward_months=3):
+def pick_first_slot(page, max_forward_months=2):
+    """Scans the active 2-month calendar window at maximum speed and checks the first open time slot."""
     day_selectors = [
         ".flatpickr-day:not(.flatpickr-disabled):not(.prevMonthDay):not(.nextMonthDay)",
         "td[data-handler='selectDay']:not(.ui-state-disabled)",
@@ -512,7 +483,7 @@ def pick_first_slot(page, max_forward_months=3):
                 nxt = page.locator(ns)
                 if nxt.count() > 0 and nxt.first.is_visible():
                     nxt.first.click()
-                    page.wait_for_timeout(180)
+                    page.wait_for_timeout(120)
                     clicked_next = True
                     break
             if not clicked_next:
@@ -525,7 +496,7 @@ def pick_first_slot(page, max_forward_months=3):
 
     times = page.locator("input[type=checkbox]:not([disabled]):not(:checked)")
     try:
-        times.first.wait_for(state="visible", timeout=2500)
+        times.first.wait_for(state="visible", timeout=2000)
     except Exception:
         pass
     if times.count() == 0:
@@ -535,12 +506,11 @@ def pick_first_slot(page, max_forward_months=3):
 
 def wait_for_dates_on_page3(page, deadline=None):
     """
-    Polls Page 3 calendar fast (~1.0s) via AJAX month toggle while pre-solving the Page 3 2Captcha
-    in a background thread so submission takes < 0.5s with zero 2Captcha wait when a slot opens.
+    All-active ~0.55s AJAX calendar poll with generation-guarded background 2Captcha pre-solving.
+    Every profile stays armed on Page 3 so when a slot drops, submission fires in ~120ms.
     """
     last_page3_notice = 0.0
-    reported_empty = False
-    pre_solved = {"code": None, "id": None, "src": None, "solving": False}
+    pre_solved = {"code": None, "id": None, "src": None, "solving": False, "gen": 0}
     pre_lock = threading.Lock()
 
     def start_presolve():
@@ -551,13 +521,14 @@ def wait_for_dates_on_page3(page, deadline=None):
                 if pre_solved["solving"] or (pre_solved["code"] and pre_solved["src"] == src):
                     return
                 pre_solved["solving"] = True
+                my_gen = pre_solved["gen"]
             png_bytes = img_el.screenshot()
 
             def _worker():
                 try:
                     code, cid = solve_captcha_bytes_with_2captcha(png_bytes, "page3_presolve")
                     with pre_lock:
-                        if len(code) >= 3:
+                        if pre_solved["gen"] == my_gen and len(code) >= 3:
                             pre_solved["code"] = code
                             pre_solved["id"] = cid
                             pre_solved["src"] = src
@@ -581,30 +552,20 @@ def wait_for_dates_on_page3(page, deadline=None):
                 "Session expired or redirected away from Page 3; returning to monitor to re-authenticate."
             )
 
-        # Pre-fill note immediately while waiting so zero time is wasted when a slot appears
         fill_page3_note(page)
 
         try:
-            pick_first_slot(page, max_forward_months=3)
+            pick_first_slot(page, max_forward_months=2)
             with pre_lock:
                 if pre_solved["code"]:
                     return {"code": pre_solved["code"], "id": pre_solved["id"]}
             return None
         except NoDatesAvailable as no_dates:
-            if not reported_empty:
-                report_empty_page3()
-                check_city_signal()
-                reported_empty = True
-                if ROLE == "FOLLOWER" and not DATES_OPEN:
-                    raise FollowerStandby(
-                        "Another runner is monitoring Page 3; switching to backend-only standby."
-                    )
             if deadline is not None and time.time() >= deadline:
                 raise NoDatesAvailable(
                     f"{no_dates} Workflow window ended; the next run will check again."
                 ) from no_dates
 
-            # Pre-solve the Page 3 CAPTCHA via 2Captcha in the background while waiting
             start_presolve()
 
             stamp = time.strftime("%H:%M:%S")
@@ -613,20 +574,20 @@ def wait_for_dates_on_page3(page, deadline=None):
                     "RUNNING",
                     event_type="NO_DATES_YET",
                     message=(
-                        f"{no_dates} Polling Page 3 directly with pre-solved CAPTCHA armed."
+                        f"{no_dates} Polling Page 3 at max speed with pre-solved 2Captcha armed."
                     ),
                 )
                 notify(
                     f"Estonia {CITY}: {no_dates} "
-                    "Polling Page 3 directly with pre-solved CAPTCHA armed."
+                    "Polling Page 3 at max speed with pre-solved 2Captcha armed."
                 )
                 last_page3_notice = time.time()
 
-            # Reset calendar view via AJAX (<) without invalidating CAPTCHA;
-            # full page reload every 45s keeps the server session alive.
+            # Keep-alive reload every 45s increments generation ID so stale mid-flight solves are discarded
             if time.monotonic() - last_full_reload >= 45.0:
                 print(f"[{stamp}] Keep-alive Page 3 reload...")
                 with pre_lock:
+                    pre_solved["gen"] += 1
                     pre_solved["code"] = None
                     pre_solved["id"] = None
                     pre_solved["src"] = None
@@ -635,25 +596,23 @@ def wait_for_dates_on_page3(page, deadline=None):
                 except PlaywrightTimeoutError as error:
                     print(f"Page 3 reload timed out; retrying: {error}")
                 last_full_reload = time.monotonic()
-                page.wait_for_timeout(400)
+                page.wait_for_timeout(250)
             else:
                 prev_btn = page.locator(".flatpickr-prev-month:not(.flatpickr-disabled), .ui-datepicker-prev:not(.ui-state-disabled)")
-                for _ in range(3):
+                for _ in range(2):
                     if prev_btn.count() > 0 and prev_btn.first.is_visible():
                         prev_btn.first.click()
-                        page.wait_for_timeout(100)
-                page.wait_for_timeout(1000)
+                        page.wait_for_timeout(60)
+                page.wait_for_timeout(400)
 
 
 def autofill_flow(page, service_label, deadline=None):
     ensure_profile_running()
     page.locator("#broneering_toiming").select_option(label=service_label)
-    page.wait_for_timeout(100)
+    page.wait_for_timeout(80)
 
-    refresh_btn = page.get_by_role("button", name=re.compile("Uuenda|refresh|reload", re.I))
-    if refresh_btn.count() > 0:
-        refresh_btn.first.click()
-        page.wait_for_timeout(800)
+    # Bind session cookie with fast image-change verification instead of fixed 800ms + 600ms sleeps
+    refresh_captcha_fast(page)
 
     # Page 1 -> 2Captcha -> Next -> Verify Page 2 advance (up to 3 tries)
     success = False
@@ -663,7 +622,7 @@ def autofill_flow(page, service_label, deadline=None):
         captcha_id = solve_captcha_with_2captcha(
             page,
             f"page1_attempt_{attempt}",
-            settle_ms=600,
+            settle_ms=100,
         )
         if not captcha_id:
             update_backend_status(
@@ -673,13 +632,7 @@ def autofill_flow(page, service_label, deadline=None):
             )
             continue
 
-        send_photo(
-            page.screenshot(full_page=False),
-            f"Page 1 filled by script (attempt {attempt}/3)",
-            stage="page1",
-        )
-
-        click_next(page, "next page", wait_ms=1200)
+        click_next(page, "next page", wait_ms=600)
 
         is_page2 = page.locator("input[type='text'], input[type='email'], input[type='tel'], input:not([type])").count() >= 3
         if is_page2:
@@ -715,25 +668,17 @@ def autofill_flow(page, service_label, deadline=None):
         )
         return False
 
-    # Page 2 -> Personal details -> Next
+    # Page 2 -> Instant ~15ms JS population -> Immediate Next
     try:
-        for key, val in PROFILE.items():
-            if not val:
-                raise RuntimeError(f"missing profile value for '{key}'")
-            fill_field(page, key, val)
-        send_photo(
-            page.screenshot(full_page=False),
-            "Page 2 filled by script (2Captcha)",
-            stage="page2",
-        )
-        click_next(page, "next page", wait_ms=800)
+        fill_page2_instant(page, PROFILE)
+        click_next(page, "next page", wait_ms=500)
     except (MonitoringStopped, requests.RequestException):
         raise
     except Exception as e:
         send_photo(page.screenshot(full_page=False), f"Page 2 Error: {e}", stage="error")
         raise e
 
-    # Page 3: Wait for slot (with note pre-filled & CAPTCHA pre-solved via 2Captcha) -> Instant Submit
+    # Page 3: All profiles sit pre-armed here -> Instant sub-second submit when slot opens
     presolved_captcha = wait_for_dates_on_page3(page, deadline)
     fill_page3_note(page)
 
@@ -749,19 +694,21 @@ def autofill_flow(page, service_label, deadline=None):
             captcha_id = solve_captcha_with_2captcha(
                 page,
                 f"final_attempt_{attempt}",
-                settle_ms=100,
+                settle_ms=80,
             )
             if not captcha_id:
                 continue
 
-        # Capture viewport screenshot buffer in memory BEFORE clicking submit, upload in background AFTER clicking!
-        pre_submit_shot = page.screenshot(full_page=False)
-        click_next(page, "book the appointment", wait_ms=1000)
+        # Fire click FIRST with zero screenshot blocking before the HTTP POST
+        book_btn = page.get_by_role("button", name=re.compile("book the appointment", re.I)).first
+        book_btn.click(no_wait_after=True)
         send_photo(
-            pre_submit_shot,
+            page.screenshot(full_page=False),
             f"Page 3 submitted: date, note & CAPTCHA filled (attempt {attempt}/3)",
             stage="before_submit",
         )
+        page.wait_for_load_state("domcontentloaded")
+        page.wait_for_timeout(700)
 
         body_text = page.inner_text("body").lower()
         has_confirmation = any(w in body_text for w in ("booked", "confirmation", "success"))
@@ -843,7 +790,7 @@ def load_page(page):
             raise
         except Exception as e:
             print(f"Load attempt {attempt + 1} failed:", e)
-            page.wait_for_timeout(3000)
+            page.wait_for_timeout(2000)
     return False
 
 
@@ -887,8 +834,7 @@ def main():
     start = time.time()
     last_availability_report = 0.0
     last_no_dates_notice = 0.0
-    last_follower_notice = 0.0
-    last_key, last_alert, load_fails, booked = None, 0.0, 0, False
+    last_key, load_fails, booked = None, 0, False
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -896,25 +842,8 @@ def main():
 
         while True:
             t0 = time.time()
-            follower_standby = False
             try:
                 ensure_profile_running()
-
-                if AUTOFILL and not TEST_MODE:
-                    check_city_signal()
-                    if ROLE == "FOLLOWER" and not DATES_OPEN:
-                        follower_standby = True
-                        stamp = time.strftime("%H:%M:%S")
-                        if time.time() - last_follower_notice >= 60:
-                            print(
-                                f"[{stamp}] Standby as FOLLOWER for "
-                                f"{CITY} / {SERVICE_MATCH} (0 portal hits, 0 CAPTCHAs)."
-                            )
-                            last_follower_notice = time.time()
-                        if time.time() - start + 1.5 > LOOP_SECONDS:
-                            break
-                        time.sleep(1.5)
-                        continue
 
                 if not load_page(page):
                     load_fails += 1
@@ -960,17 +889,7 @@ def main():
                         if AUTOFILL:
                             match = next((s for s in services
                                           if SERVICE_MATCH.lower() in s.lower()), None)
-                            if not match:
-                                pass
-                            elif ROLE == "FOLLOWER" and not DATES_OPEN:
-                                follower_standby = True
-                                if time.time() - last_follower_notice >= 60:
-                                    print(
-                                        f"[{stamp}] Standby as FOLLOWER for "
-                                        f"{CITY} / {SERVICE_MATCH}; waiting for the master signal."
-                                    )
-                                    last_follower_notice = time.time()
-                            else:
+                            if match:
                                 try:
                                     if autofill_flow(
                                         page,
@@ -990,10 +909,6 @@ def main():
                                         event_type="SESSION_EXPIRED",
                                         message=str(se),
                                     )
-                                except FollowerStandby as standby:
-                                    print(f"[{stamp}] {standby}")
-                                    ROLE = "FOLLOWER"
-                                    follower_standby = not DATES_OPEN
                                 except NoDatesAvailable as nda:
                                     print(f"[{stamp}] {nda} Continuing continuous loop...")
                                     if time.time() - last_no_dates_notice > REALERT:
@@ -1041,8 +956,7 @@ def main():
                 break
             if time.time() - start + INTERVAL > LOOP_SECONDS:
                 break
-            wait_interval = 1.5 if follower_standby else INTERVAL
-            time.sleep(max(1.0, wait_interval - (time.time() - t0)))
+            time.sleep(max(0.5, INTERVAL - (time.time() - t0)))
 
         for t in upload_threads:
             t.join(timeout=15)
