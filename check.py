@@ -66,25 +66,20 @@ class LiveLogStream:
     def isatty(self):
         return self.stream.isatty()
 
-    def __getattr__(self, name):
-        return getattr(self.stream, name)
-
     @property
     def encoding(self):
         return self.stream.encoding
 
 
-LIVE_LOG_STREAM = sys.stdout
-if not isinstance(LIVE_LOG_STREAM, LiveLogStream):
-    LIVE_LOG_STREAM = LiveLogStream(LIVE_LOG_STREAM)
-    sys.stdout = LIVE_LOG_STREAM
+if not isinstance(sys.stdout, LiveLogStream):
+    sys.stdout = LiveLogStream(sys.stdout)
 
 
 def current_live_logs():
     with LIVE_LOG_LOCK:
         lines = list(LIVE_LOG_BUFFER)
-        if LIVE_LOG_STREAM.pending:
-            lines.append(LIVE_LOG_STREAM.pending)
+        if sys.stdout.pending:
+            lines.append(sys.stdout.pending)
     return "\n".join(lines)[-8000:]
 
 
@@ -889,12 +884,7 @@ def main():
                         notify(f"TEST: {CITY} services right now: {services or 'none'}")
                     elif services:
                         key = tuple(sorted(services))
-                        if key != last_key:
-                            update_backend_status(
-                                "RUNNING",
-                                event_type="SLOT_DETECTED",
-                                message=f"Available services detected in {CITY}: {', '.join(services)}",
-                            )
+                        if key != last_key:                            
                         last_key = key
 
                         if AUTOFILL:
