@@ -883,9 +883,7 @@ def main():
                     if TEST_MODE:
                         notify(f"TEST: {CITY} services right now: {services or 'none'}")
                     elif services:
-                        key = tuple(sorted(services))
-                        if key != last_key:                            
-                        last_key = key
+                        last_key = tuple(sorted(services))
 
                         if AUTOFILL:
                             match = next((s for s in services
