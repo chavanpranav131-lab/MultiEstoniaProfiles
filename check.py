@@ -824,18 +824,13 @@ def main():
                                 event_type="SLOT_DETECTED",
                                 message=f"Available services detected in {CITY}: {', '.join(services)}",
                             )
-                        if key != last_key or time.time() - last_alert > REALERT:
-                            notify(f"Estonia {CITY}: booking options appeared: "
-                                   + ", ".join(services) + f"\nBook now: {URL}")
-                            last_key, last_alert = key, time.time()
+                        last_key = key
 
                         if AUTOFILL:
                             match = next((s for s in services
                                           if SERVICE_MATCH.lower() in s.lower()), None)
                             if not match:
-                                if time.time() - last_no_dates_notice > REALERT:
-                                    notify(f"Slots exist in {CITY} but none match '{SERVICE_MATCH}'.")
-                                    last_no_dates_notice = time.time()
+                                pass
                             elif ROLE == "FOLLOWER" and not DATES_OPEN:
                                 follower_standby = True
                                 if time.time() - last_follower_notice >= 60:
