@@ -20,6 +20,7 @@ class Profile(Base):
 
     status = Column(String(20), nullable=False, default="STOPPED")  # STOPPED | RUNNING | BOOKED | ERROR
     active_run_id = Column(String(100), nullable=True)
+    live_logs = Column(String(8000), nullable=False, default="")
 
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     screenshots = relationship(

@@ -99,6 +99,7 @@ class StatusUpdateRequest(BaseModel):
     id: str
     status: Literal["BOOKED", "ERROR", "RUNNING", "STOPPED"]
     active_run_id: Optional[str] = None
+    live_logs: Optional[str] = Field(default=None, max_length=8000)
     error_message: Optional[str] = None
     event_type: Optional[
         Literal[

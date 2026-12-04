@@ -16,6 +16,9 @@ let activeScreenshot;
 let selectedRun;
 let replayTimer;
 let lastRunsFingerprint = "";
+let logsPollTimer = null;
+let logsFetchInFlight = false;
+let logsCompletedAt = 0;
 
 async function api(path, options = {}) {
   const response = await fetch(path, {
@@ -560,6 +563,72 @@ async function refreshRuns() {
   }
 }
 
+function stopGithubLogsPolling() {
+  clearInterval(logsPollTimer);
+  logsPollTimer = null;
+}
+
+async function fetchGithubLogs() {
+  if (logsFetchInFlight) return;
+  logsFetchInFlight = true;
+  const stepsList = document.querySelector("#github-steps-list");
+  const output = document.querySelector("#github-logs-output");
+  const runLink = document.querySelector("#github-run-link");
+  const status = document.querySelector("#github-logs-status");
+
+  try {
+    const data = await api(
+      `/api/profiles/${encodeURIComponent(profileId)}/github-logs`,
+    );
+    status.textContent = `Run ${data.run_id} · ${data.status || "unknown"}${data.conclusion ? ` · ${data.conclusion}` : ""}`;
+    if (data.html_url) {
+      runLink.href = data.html_url;
+      runLink.hidden = false;
+    }
+
+    stepsList.replaceChildren();
+    for (const step of data.steps || []) {
+      const item = document.createElement("li");
+      item.textContent = `${step.name} — ${step.status}${step.conclusion ? ` (${step.conclusion})` : ""}`;
+      stepsList.append(item);
+    }
+    if (!data.steps?.length) {
+      const item = document.createElement("li");
+      item.textContent = "Waiting for GitHub to assign a runner.";
+      stepsList.append(item);
+    }
+
+    output.textContent = data.logs || "No console output yet.";
+    output.scrollTop = output.scrollHeight;
+    if (data.status === "completed") {
+      if (!logsCompletedAt) logsCompletedAt = Date.now();
+      if (data.logs_available || Date.now() - logsCompletedAt >= 120000) {
+        stopGithubLogsPolling();
+      }
+    } else {
+      logsCompletedAt = 0;
+    }
+  } catch (error) {
+    status.textContent = "Unable to load run";
+    output.textContent = error.message;
+  } finally {
+    logsFetchInFlight = false;
+  }
+}
+
+function openGithubLogs() {
+  const panel = document.querySelector("#github-logs-panel");
+  if (!panel.open) panel.showModal();
+  logsCompletedAt = 0;
+  fetchGithubLogs();
+  if (!logsPollTimer) logsPollTimer = setInterval(fetchGithubLogs, 4000);
+}
+
+function closeGithubLogs() {
+  stopGithubLogsPolling();
+  document.querySelector("#github-logs-panel").close();
+}
+
 async function clearReplay() {
   const confirmed = await confirmAction({
     title: "Permanently clear run replay?",
@@ -728,6 +797,9 @@ document.querySelector("#replay-speed").addEventListener("change", () => {
   startReplay();
 });
 document.querySelector("#replay-export").addEventListener("click", exportSelectedRun);
+document.querySelector("#btn-live-logs").addEventListener("click", openGithubLogs);
+document.querySelector("#btn-close-logs").addEventListener("click", closeGithubLogs);
+document.querySelector("#github-logs-panel").addEventListener("cancel", stopGithubLogsPolling);
 document.querySelector("#clear-replay").addEventListener("click", clearReplay);
 document.querySelector("#clear-screenshots").addEventListener("click", clearScreenshots);
 document.querySelector("#delete-screenshot").addEventListener("click", () => {

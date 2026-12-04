@@ -8,6 +8,7 @@ import secrets
 import shutil
 import time
 import uuid
+import zipfile
 from datetime import datetime, timedelta, timezone
 from email.utils import parseaddr
 from io import BytesIO
@@ -88,6 +89,23 @@ def migrate_screenshot_storage_column() -> None:
 
 
 migrate_screenshot_storage_column()
+
+
+def migrate_profile_live_logs_column() -> None:
+    columns = {
+        column["name"] for column in inspect(engine).get_columns("profiles")
+    }
+    if "live_logs" not in columns:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE profiles "
+                    "ADD COLUMN live_logs VARCHAR(8000) NOT NULL DEFAULT ''"
+                )
+            )
+
+
+migrate_profile_live_logs_column()
 
 
 def migrate_city_watch_empty_confirmed_column() -> None:
@@ -185,6 +203,30 @@ def github_headers() -> dict:
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
     }
+
+
+def github_log_text(response: httpx.Response) -> Optional[str]:
+    content = response.content
+    if not content:
+        return None
+
+    log_text = ""
+    try:
+        with zipfile.ZipFile(BytesIO(content)) as archive:
+            text_files = [
+                name for name in archive.namelist()
+                if not name.endswith("/")
+            ]
+            log_text = "\n".join(
+                archive.read(name).decode("utf-8", errors="replace")
+                for name in text_files
+            )
+    except zipfile.BadZipFile:
+        log_text = response.text
+
+    if not log_text.strip():
+        return None
+    return "\n".join(log_text.splitlines()[-250:])[-20000:]
 
 
 def add_notification(db: Session, profile_id: str, event_type: str, message: str):
@@ -1246,6 +1288,97 @@ def profile_runs(
     )
 
 
+@app.get("/api/profiles/{profile_id}/github-logs")
+async def get_profile_github_logs(
+    profile_id: str,
+    _: DashboardSession = Depends(require_dashboard),
+    db: Session = Depends(get_db),
+):
+    profile = db.query(Profile).filter(Profile.id == profile_id).first()
+    if not profile:
+        raise HTTPException(status_code=404, detail="Profile not found")
+
+    run_id = profile.active_run_id
+    if not run_id:
+        latest_run = (
+            db.query(ProfileRun)
+            .filter(ProfileRun.profile_id == profile_id)
+            .order_by(ProfileRun.started_at.desc())
+            .first()
+        )
+        run_id = latest_run.run_id if latest_run else None
+    if not run_id:
+        raise HTTPException(status_code=404, detail="No workflow run found for this profile")
+    if not re.fullmatch(r"\d{1,30}", run_id):
+        raise HTTPException(status_code=409, detail="The stored run ID is not a GitHub Actions run ID")
+
+    repository_url = f"https://api.github.com/repos/{GH_OWNER}/{GH_REPO}"
+    jobs_url = f"{repository_url}/actions/runs/{run_id}/jobs"
+    headers = github_headers()
+    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+        jobs_response = await client.get(jobs_url, headers=headers)
+        if jobs_response.status_code != 200:
+            logger.warning(
+                "GitHub jobs API returned %s for profile %s run %s",
+                jobs_response.status_code,
+                profile_id,
+                run_id,
+            )
+            raise HTTPException(
+                status_code=502,
+                detail=f"GitHub could not return job status (HTTP {jobs_response.status_code}).",
+            )
+
+        jobs = jobs_response.json().get("jobs", [])
+        if not jobs:
+            return {
+                "run_id": run_id,
+                "job_id": None,
+                "html_url": f"https://github.com/{GH_OWNER}/{GH_REPO}/actions/runs/{run_id}",
+                "status": "queued",
+                "conclusion": None,
+                "steps": [],
+                "logs": profile.live_logs or "Waiting for GitHub runner to start...",
+                "logs_available": False,
+            }
+
+        job = jobs[0]
+        steps = [
+            {
+                "name": step.get("name", "Unnamed step"),
+                "status": step.get("status", "unknown"),
+                "conclusion": step.get("conclusion"),
+                "number": step.get("number"),
+            }
+            for step in job.get("steps", [])
+        ]
+        log_text = None
+        if job.get("status") == "completed":
+            logs_url = f"{repository_url}/actions/jobs/{job['id']}/logs"
+            logs_response = await client.get(logs_url, headers=headers)
+            if logs_response.status_code == 200:
+                log_text = github_log_text(logs_response)
+            elif logs_response.status_code not in (202, 404):
+                logger.warning(
+                    "GitHub logs API returned %s for profile %s job %s",
+                    logs_response.status_code,
+                    profile_id,
+                    job["id"],
+                )
+
+    return {
+        "run_id": run_id,
+        "job_id": job.get("id"),
+        "html_url": job.get("html_url")
+        or f"https://github.com/{GH_OWNER}/{GH_REPO}/actions/runs/{run_id}",
+        "status": job.get("status"),
+        "conclusion": job.get("conclusion"),
+        "steps": steps,
+        "logs": log_text or profile.live_logs or "No console output has been reported yet.",
+        "logs_available": bool(log_text),
+    }
+
+
 @app.get("/api/profiles/{profile_id}/report")
 def profile_report(
     profile_id: str,
@@ -1625,6 +1758,9 @@ def update_profile_status(
 
     if payload.status == "RUNNING" and profile.status != "RUNNING":
         raise HTTPException(status_code=409, detail="Profile is no longer RUNNING")
+
+    if payload.live_logs is not None:
+        profile.live_logs = payload.live_logs[-8000:]
 
     run_id = payload.active_run_id or profile.active_run_id
     if run_id:

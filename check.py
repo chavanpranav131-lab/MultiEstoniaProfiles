@@ -2,6 +2,7 @@
 Estonian MFA booking monitor - v8.3 (100ms Settle + Session-Bound CAPTCHA Refresh, Staggered Sprint, Zero-Portal-Hit Follower Standby, Auto-Context Reset)
 """
 import os, re, sys, threading, time, requests
+from collections import deque
 from twocaptcha import TwoCaptcha
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_playwright
 
@@ -29,10 +30,62 @@ solver = TwoCaptcha(TWOCAPTCHA_API_KEY)
 
 PROFILE = {}
 LAST_PROFILE_CHECK = 0.0
+LIVE_LOG_BUFFER = deque(maxlen=40)
+LIVE_LOG_LOCK = threading.Lock()
+STATUS_UPDATE_LOCK = threading.Lock()
 ROLE = "MASTER"
 DATES_OPEN = False
 telegram_failed = False
 upload_threads = []
+
+
+class LiveLogStream:
+    def __init__(self, stream):
+        self.stream = stream
+        self.pending = ""
+
+    def write(self, text):
+        written = self.stream.write(text)
+        if text:
+            with LIVE_LOG_LOCK:
+                self.pending += text
+                lines = self.pending.splitlines(keepends=True)
+                self.pending = ""
+                for line in lines:
+                    if line.endswith(("\n", "\r")):
+                        LIVE_LOG_BUFFER.append(line.rstrip("\r\n"))
+                    else:
+                        self.pending = line[-2000:]
+                if len(self.pending) > 2000:
+                    self.pending = self.pending[-2000:]
+        return written
+
+    def flush(self):
+        return self.stream.flush()
+
+    def isatty(self):
+        return self.stream.isatty()
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+    @property
+    def encoding(self):
+        return self.stream.encoding
+
+
+LIVE_LOG_STREAM = sys.stdout
+if not isinstance(LIVE_LOG_STREAM, LiveLogStream):
+    LIVE_LOG_STREAM = LiveLogStream(LIVE_LOG_STREAM)
+    sys.stdout = LIVE_LOG_STREAM
+
+
+def current_live_logs():
+    with LIVE_LOG_LOCK:
+        lines = list(LIVE_LOG_BUFFER)
+        if LIVE_LOG_STREAM.pending:
+            lines.append(LIVE_LOG_STREAM.pending)
+    return "\n".join(lines)[-8000:]
 
 
 class MonitoringStopped(Exception):
@@ -188,6 +241,7 @@ def update_backend_status(
         "id": PROFILE_ID,
         "status": status,
         "active_run_id": ACTIVE_RUN_ID,
+        "live_logs": current_live_logs(),
         "error_message": error_message,
         "event_type": event_type,
         "message": message,
@@ -195,20 +249,29 @@ def update_backend_status(
         "city": city,
         "available_services": available_services or [],
     }
-    try:
-        response = requests.post(
-            f"{BACKEND_URL}/api/profile/status",
-            headers=backend_headers(),
-            json=body,
-            timeout=30,
-        )
-        response.raise_for_status()
-    except requests.HTTPError as exc:
-        if status == "RUNNING" and exc.response is not None and exc.response.status_code == 409:
-            raise MonitoringStopped(f"Profile {PROFILE_ID} is no longer RUNNING.") from exc
-        print(f"Could not update backend status to {status}: {exc}")
-    except requests.RequestException as exc:
-        print(f"Could not update backend status to {status}: {exc}")
+    with STATUS_UPDATE_LOCK:
+        try:
+            response = requests.post(
+                f"{BACKEND_URL}/api/profile/status",
+                headers=backend_headers(),
+                json=body,
+                timeout=30,
+            )
+            response.raise_for_status()
+        except requests.HTTPError as exc:
+            if status == "RUNNING" and exc.response is not None and exc.response.status_code == 409:
+                raise MonitoringStopped(f"Profile {PROFILE_ID} is no longer RUNNING.") from exc
+            print(f"Could not update backend status to {status}: {exc}")
+        except requests.RequestException as exc:
+            print(f"Could not update backend status to {status}: {exc}")
+
+
+def publish_live_logs(stop_event):
+    while not stop_event.wait(12):
+        try:
+            update_backend_status("RUNNING")
+        except MonitoringStopped:
+            return
 
 
 def notify(msg):
@@ -735,6 +798,14 @@ def main():
             flag.write("profile stopped")
         return
 
+    live_log_stop = threading.Event()
+    live_log_thread = threading.Thread(
+        target=publish_live_logs,
+        args=(live_log_stop,),
+        daemon=True,
+    )
+    live_log_thread.start()
+
     if TEST_MODE:
         notify("TEST: the bot can post here.")
 
@@ -921,6 +992,9 @@ def main():
         except Exception:
             pass
         browser.close()
+
+    live_log_stop.set()
+    live_log_thread.join(timeout=2)
 
     if telegram_failed:
         sys.exit(1)

@@ -326,6 +326,12 @@ h1 { margin: 0; font-size: clamp(2rem, 4vw, 2.7rem); letter-spacing: -.055em; }
 .run-replay-panel { grid-column: 1 / -1; }
 .replay-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .replay-controls .button { min-height: 33px; padding: 0 10px; font-size: .67rem; }
+.github-logs-dialog { width: min(940px, calc(100% - 28px)); }
+.github-logs-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.github-logs-section-title { margin: 18px 0 8px; color: #3b465c; font-size: .78rem; }
+.github-steps-list { display: grid; gap: 6px; max-height: 190px; overflow: auto; margin: 0; border: 1px solid #e8ebf2; border-radius: 9px; padding: 12px 12px 12px 34px; color: #536078; font-size: .76rem; }
+.github-steps-list li::marker { color: #5267cc; font-weight: 800; }
+.github-logs-output { max-height: min(48vh, 500px); min-height: 180px; overflow: auto; margin: 0; border-radius: 10px; padding: 14px; color: #d7e2f2; background: #111827; font: .72rem/1.55 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 .gallery-heading-actions { display: flex; align-items: center; gap: 8px; }
 .gallery-heading-actions .button { min-height: 33px; padding: 0 10px; font-size: .67rem; }
 .replay-speed-label { display: flex; align-items: center; gap: 5px; color: #79849a; font-size: .65rem; }
