@@ -1443,107 +1443,80 @@ def availability_history(
     days: int = Query(default=30, ge=1, le=90),
     profile_id: Optional[str] = Query(default=None, max_length=100),
     city: Optional[str] = Query(default=None, max_length=100),
-    from_datetime: Optional[datetime] = Query(default=None),
-    to_datetime: Optional[datetime] = Query(default=None),
-    limit: int = Query(default=100, ge=1, le=500),
-    offset: int = Query(default=0, ge=0, le=1_000_000),
     _: DashboardSession = Depends(require_dashboard),
     db: Session = Depends(get_db),
 ):
-    from_utc = utc_datetime(from_datetime) if from_datetime else None
-    to_utc = utc_datetime(to_datetime) if to_datetime else None
-    if from_utc and to_utc and from_utc > to_utc:
-        raise HTTPException(
-            status_code=422,
-            detail="from_datetime must not be after to_datetime",
-        )
-
-    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-    query = db.query(AvailabilityObservation).filter(AvailabilityObservation.observed_at >= cutoff)
-    if from_utc:
-        query = query.filter(
-            AvailabilityObservation.observed_at
-            >= max(cutoff, from_utc)
-        )
-    if to_utc:
-        query = query.filter(AvailabilityObservation.observed_at <= to_utc)
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=days)
+    query = (
+        db.query(AvailabilityObservation, Profile.service_match)
+        .join(Profile, Profile.id == AvailabilityObservation.profile_id)
+        .filter(AvailabilityObservation.observed_at >= cutoff)
+    )
     if profile_id:
         query = query.filter(AvailabilityObservation.profile_id == profile_id)
     if city:
         query = query.filter(AvailabilityObservation.city == city)
 
-    total_records = query.count()
-    observations = (
-        query.order_by(AvailabilityObservation.observed_at)
-        .limit(10_000)
-        .all()
-    )
-    records = (
-        db.query(AvailabilityObservation, Profile.first_name, Profile.surname)
-        .join(Profile, Profile.id == AvailabilityObservation.profile_id)
-        .filter(AvailabilityObservation.id.in_(
-            query.with_entities(AvailabilityObservation.id)
-        ))
-        .order_by(AvailabilityObservation.observed_at.desc(), AvailabilityObservation.id.desc())
-        .offset(offset)
-        .limit(limit)
+    rows = (
+        query.order_by(
+            AvailabilityObservation.observed_at.asc(),
+            AvailabilityObservation.id.asc(),
+        )
+        .limit(20_000)
         .all()
     )
 
-    daily = {}
-    for observation in observations:
-        day = observation.observed_at.strftime("%Y-%m-%d")
-        key = (day, observation.city)
-        bucket = daily.setdefault(
-            key,
-            {
-                "date": day,
-                "city": observation.city,
-                "checks": 0,
-                "available_checks": 0,
-                "services": set(),
-                "first_observed_at": observation.observed_at,
-                "last_observed_at": observation.observed_at,
-            },
-        )
-        bucket["checks"] += 1
-        bucket["last_observed_at"] = observation.observed_at
+    max_gap = timedelta(minutes=5)
+    active_windows: dict[tuple[str, str], dict] = {}
+    closed_windows: list[dict] = []
+
+    for observation, service_match in rows:
+        obs_time = utc_datetime(observation.observed_at)
+        key = (observation.city, service_match)
+        needle = (service_match or "").strip().lower()
         services = observation.available_services or []
-        if services:
-            bucket["available_checks"] += 1
-            bucket["services"].update(services)
+        matched = [s for s in services if needle and needle in s.lower()]
+
+        current = active_windows.get(key)
+        if matched:
+            if current and (obs_time - current["end_at"]) <= max_gap:
+                current["end_at"] = obs_time
+                current["matched_service"] = matched[0]
+            else:
+                if current:
+                    closed_windows.append(current)
+                active_windows[key] = {
+                    "city": observation.city,
+                    "service_match": service_match,
+                    "matched_service": matched[0],
+                    "start_at": obs_time,
+                    "end_at": obs_time,
+                    "is_open": True,
+                }
+        else:
+            if current:
+                current["is_open"] = False
+                closed_windows.append(current)
+                del active_windows[key]
+
+    all_windows = closed_windows + list(active_windows.values())
+    all_windows.sort(key=lambda w: w["start_at"], reverse=True)
+
     return {
         "days": days,
-        "total_records": total_records,
-        "limit": limit,
-        "offset": offset,
-        "observations": [
+        "total_windows": len(all_windows),
+        "windows": [
             {
-                **bucket,
-                "services": sorted(bucket["services"]),
-                "first_observed_at": utc_datetime(bucket["first_observed_at"])
-                .isoformat()
-                .replace("+00:00", "Z"),
-                "last_observed_at": utc_datetime(bucket["last_observed_at"])
-                .isoformat()
-                .replace("+00:00", "Z"),
+                "city": w["city"],
+                "service_match": w["service_match"],
+                "matched_service": w["matched_service"],
+                "start_at": w["start_at"].isoformat().replace("+00:00", "Z"),
+                "end_at": w["end_at"].isoformat().replace("+00:00", "Z"),
+                "duration_seconds": max(0, int((w["end_at"] - w["start_at"]).total_seconds())),
+                "ongoing": bool(w["is_open"] and (now - w["end_at"]) <= timedelta(minutes=3)),
             }
-            for _, bucket in sorted(daily.items())
-        ],
-        "records": [
-            {
-                "id": observation.id,
-                "profile_id": observation.profile_id,
-                "profile_name": f"{first_name} {surname}".strip(),
-                "run_id": observation.run_id,
-                "city": observation.city,
-                "available": bool(observation.available_services),
-                "available_services": observation.available_services or [],
-                "observed_at": utc_datetime(observation.observed_at)
-                .isoformat()
-                .replace("+00:00", "Z"),
-            }
-            for observation, first_name, surname in records
+            for w in all_windows[:200]
         ],
     }
 

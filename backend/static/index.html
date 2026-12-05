@@ -123,7 +123,7 @@
         <div class="section-heading">
           <div>
             <p class="eyebrow">AVAILABILITY HISTORY</p>
-            <h2 id="availability-title">Observed booking options</h2>
+            <h2 id="availability-title">Selected service windows</h2>
           </div>
           <label class="history-range-label" for="history-days">Range
             <select id="history-days">
@@ -133,9 +133,7 @@
             </select>
           </label>
         </div>
-        <div id="availability-chart" class="availability-chart" role="region" aria-label="Availability history chart"></div>
-        <section id="availability-detail" class="availability-detail" aria-live="polite" hidden></section>
-        <div class="history-filters" aria-label="Filter availability observations">
+        <div class="history-filters" aria-label="Filter service availability windows">
           <label>Applicant
             <select id="history-profile">
               <option value="">All applicants</option>
@@ -146,38 +144,26 @@
               <option value="">All cities</option>
             </select>
           </label>
-          <label>From (local)
-            <input id="history-from" type="datetime-local">
-          </label>
-          <label>To (local)
-            <input id="history-to" type="datetime-local">
-          </label>
-          <button class="button button-secondary" id="apply-history-filters" type="button">Apply filters</button>
-          <button class="text-button" id="clear-history-filters" type="button">Clear</button>
         </div>
         <div class="history-table-heading">
-          <span id="history-count">Recent checks</span>
+          <span id="history-count">Availability windows</span>
           <span id="history-timezone"></span>
         </div>
         <div class="history-table-wrap">
           <table class="history-table">
             <thead>
               <tr>
-                <th scope="col">Date and time</th>
-                <th scope="col">Applicant</th>
                 <th scope="col">City</th>
-                <th scope="col">Observation</th>
-                <th scope="col">Run ID</th>
+                <th scope="col">Selected service</th>
+                <th scope="col">Available from</th>
+                <th scope="col">Available until</th>
+                <th scope="col">Duration</th>
               </tr>
             </thead>
             <tbody id="history-records"></tbody>
           </table>
         </div>
-        <button class="button button-secondary history-load-more" id="history-load-more" type="button" hidden>
-          Load older checks
-        </button>
-        <p id="availability-empty" class="timeline-empty">No availability checks have been recorded yet.</p>
-        <p class="gallery-notice">Availability is recorded about once per minute while a profile is running. Date/time filters narrow the selected 7, 30, or 90-day window; history starts when the runner first reports checks.</p>
+        <p id="availability-empty" class="timeline-empty">Selected service has not been available in this range.</p>
       </section>
     </main>
 
