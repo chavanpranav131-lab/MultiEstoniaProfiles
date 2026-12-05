@@ -48,6 +48,11 @@ keep the API secret private and never commit it. The same variables can be
 added to `backend/.env` for local development. Screenshot uploads return a
 service error until all three variables are configured.
 
+Open any profile and select **Live logs** to see its current GitHub Actions job
+steps and recent runner output. The panel refreshes every four seconds while it
+is open; the backend uses the configured GitHub token to retrieve completed-job
+logs.
+
 Runs are serialized per profile and coordinated by city and service. At startup,
 all active profiles in the same city/service group may make an initial Page 3
 check. Once a runner confirms that Page 3 has no dates, the backend elects one

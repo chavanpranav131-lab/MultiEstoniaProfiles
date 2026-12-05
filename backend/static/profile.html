@@ -72,6 +72,7 @@
           <button class="button button-stop" id="stop-profile" type="button">Stop</button>
           <button class="button button-secondary" id="edit-profile" type="button">Edit</button>
           <a class="button button-secondary" id="download-report" href="#">Download report</a>
+          <button class="button button-secondary" id="btn-live-logs" type="button">Live logs</button>
           <button class="button button-danger" id="delete-profile" type="button">Delete</button>
           <button class="button button-secondary sign-out-button" type="button">Sign out</button>
         </div>
@@ -206,6 +207,26 @@
           <button id="delete-screenshot" class="button button-danger" type="button">Delete image</button>
           <a id="screenshot-download" class="button button-secondary" href="#" download>Download image</a>
         </footer>
+      </div>
+    </dialog>
+
+    <dialog id="github-logs-panel" class="profile-dialog github-logs-dialog">
+      <div class="confirm-content">
+        <header class="dialog-header">
+          <div>
+            <p class="eyebrow">RUNNER OUTPUT</p>
+            <h2>Runner steps &amp; console output</h2>
+          </div>
+          <button class="icon-button" id="btn-close-logs" type="button" aria-label="Close live logs">×</button>
+        </header>
+        <div class="github-logs-toolbar">
+          <span id="github-logs-status" class="replay-meta" aria-live="polite">Loading run status…</span>
+          <a id="github-run-link" class="button button-secondary" href="#" target="_blank" rel="noopener noreferrer" hidden>Open on GitHub</a>
+        </div>
+        <h3 class="github-logs-section-title">Job steps</h3>
+        <ol id="github-steps-list" class="github-steps-list"></ol>
+        <h3 class="github-logs-section-title">Console output</h3>
+        <pre id="github-logs-output" class="github-logs-output" aria-live="polite">Loading logs…</pre>
       </div>
     </dialog>
 
