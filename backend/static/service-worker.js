@@ -1,4 +1,4 @@
-const CACHE_NAME = "profile-dashboard-v1";
+const CACHE_NAME = "profile-dashboard-v2";
 const STATIC_ASSETS = [
   "/dashboard.css",
   "/auth.js",
