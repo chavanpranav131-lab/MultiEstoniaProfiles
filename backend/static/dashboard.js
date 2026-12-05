@@ -12,6 +12,39 @@ let confirmHandler;
 let availabilityRequestId = 0;
 let sseRefreshTimer = null;
 
+function parseDateValue(value) {
+  if (value instanceof Date) return value;
+  if (!value) return new Date(NaN);
+  const str = String(value);
+  const normalized = /(?:Z|[+-]\d{2}:\d{2})$/i.test(str) ? str : `${str}Z`;
+  return new Date(normalized);
+}
+
+function formatDateTime12h(value) {
+  const date = parseDateValue(value);
+  if (Number.isNaN(date.getTime())) return "Time unavailable";
+  return date.toLocaleString(undefined, {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: true,
+  });
+}
+
+function formatTime12h(value) {
+  const date = parseDateValue(value);
+  if (Number.isNaN(date.getTime())) return "Time unavailable";
+  return date.toLocaleTimeString(undefined, {
+    hour: "numeric",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: true,
+  });
+}
+
 async function api(path, options = {}) {
   const response = await fetch(path, {
     ...options,
@@ -156,10 +189,10 @@ function renderProfiles() {
       : "Ready to start";
 
     const heartbeatText = profile.last_heartbeat_at
-      ? `Heartbeat: ${new Date(profile.last_heartbeat_at).toLocaleTimeString()}`
+      ? `Heartbeat: ${formatTime12h(profile.last_heartbeat_at)}`
       : null;
     const activityText = profile.last_activity_at
-      ? `Last activity: ${new Date(profile.last_activity_at).toLocaleString()}`
+      ? `Last activity: ${formatDateTime12h(profile.last_activity_at)}`
       : "No recorded activity yet";
     card.querySelector(".profile-last-activity").textContent =
       profile.status === "RUNNING" && heartbeatText ? `${heartbeatText} · ${activityText}` : activityText;
@@ -219,7 +252,7 @@ function renderOperations() {
   const container = document.querySelector("#operations-list");
   container.replaceChildren();
   document.querySelector("#board-updated").textContent =
-    `Updated ${new Date().toLocaleTimeString()}`;
+    `Updated ${formatTime12h(new Date())}`;
   if (!profiles.length) {
     const empty = document.createElement("p");
     empty.className = "timeline-empty";
@@ -332,10 +365,7 @@ async function refreshAvailabilityHistory() {
       const fromTime = document.createElement("time");
       fromTime.dateTime = win.start_at;
       fromTime.title = `UTC: ${win.start_at}`;
-      fromTime.textContent = new Date(win.start_at).toLocaleString(undefined, {
-        dateStyle: "medium",
-        timeStyle: "medium",
-      });
+      fromTime.textContent = formatDateTime12h(win.start_at);
       fromCell.append(fromTime);
 
       const untilCell = document.createElement("td");
@@ -348,10 +378,7 @@ async function refreshAvailabilityHistory() {
         const untilTime = document.createElement("time");
         untilTime.dateTime = win.end_at;
         untilTime.title = `UTC: ${win.end_at}`;
-        untilTime.textContent = new Date(win.end_at).toLocaleString(undefined, {
-          dateStyle: "medium",
-          timeStyle: "medium",
-        });
+        untilTime.textContent = formatDateTime12h(win.end_at);
         untilCell.append(untilTime);
       }
 
@@ -367,7 +394,7 @@ async function refreshAvailabilityHistory() {
         ? `${result.total_windows} availability window${result.total_windows === 1 ? "" : "s"}`
         : "No availability windows";
     document.querySelector("#history-timezone").textContent =
-      `Times shown in ${Intl.DateTimeFormat().resolvedOptions().timeZone || "local time"}`;
+      `Times shown in ${Intl.DateTimeFormat().resolvedOptions().timeZone || "local time"} (12-hour AM/PM)`;
     empty.hidden = windows.length > 0;
   } catch (error) {
     if (requestId !== availabilityRequestId) return;
