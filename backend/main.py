@@ -24,7 +24,7 @@ import cloudinary.uploader
 import httpx
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pywebpush import WebPushException, webpush
 from sqlalchemy import func, inspect, text
@@ -136,12 +136,66 @@ def migrate_city_watch_empty_confirmed_column() -> None:
 
 migrate_city_watch_empty_confirmed_column()
 
+
+def migrate_profile_telemetry_columns() -> None:
+    columns = {
+        column["name"] for column in inspect(engine).get_columns("profiles")
+    }
+    ts_type = (
+        "TIMESTAMP WITH TIME ZONE"
+        if engine.dialect.name == "postgresql"
+        else "DATETIME"
+    )
+    alterations = [
+        ("current_stage", "VARCHAR(60) NOT NULL DEFAULT 'IDLE'"),
+        ("captcha_armed", "BOOLEAN NOT NULL DEFAULT FALSE"),
+        ("poll_ms", "INTEGER"),
+        ("last_heartbeat_at", ts_type),
+    ]
+    with engine.begin() as connection:
+        for col_name, col_def in alterations:
+            if col_name not in columns:
+                connection.execute(
+                    text(f"ALTER TABLE profiles ADD COLUMN {col_name} {col_def}")
+                )
+
+
+migrate_profile_telemetry_columns()
+
 app = FastAPI(
     title="Visa Slot Automation Backend",
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
 )
+
+SSE_SUBSCRIBERS: set[asyncio.Queue] = set()
+MAIN_EVENT_LOOP: Optional[asyncio.AbstractEventLoop] = None
+
+
+@app.on_event("startup")
+async def capture_event_loop() -> None:
+    global MAIN_EVENT_LOOP
+    MAIN_EVENT_LOOP = asyncio.get_running_loop()
+
+
+def broadcast_sse(event_name: str, payload: dict) -> None:
+    if not SSE_SUBSCRIBERS or MAIN_EVENT_LOOP is None:
+        return
+    message = f"event: {event_name}\ndata: {json.dumps(payload)}\n\n"
+
+    def _push() -> None:
+        dead = []
+        for queue in SSE_SUBSCRIBERS:
+            try:
+                queue.put_nowait(message)
+            except asyncio.QueueFull:
+                dead.append(queue)
+        for queue in dead:
+            SSE_SUBSCRIBERS.discard(queue)
+
+    MAIN_EVENT_LOOP.call_soon_threadsafe(_push)
+
 
 UPLOAD_DIR = Path(__file__).parent / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -731,6 +785,39 @@ def dashboard_coordination_roles(
     return roles
 
 
+@app.get("/api/events/stream")
+async def stream_dashboard_events(
+    request: Request,
+    _: DashboardSession = Depends(require_dashboard),
+):
+    queue: asyncio.Queue = asyncio.Queue(maxsize=100)
+    SSE_SUBSCRIBERS.add(queue)
+
+    async def event_generator():
+        try:
+            yield "event: connected\ndata: {}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    msg = await asyncio.wait_for(queue.get(), timeout=20.0)
+                    yield msg
+                except asyncio.TimeoutError:
+                    yield ": keep-alive\n\n"
+        finally:
+            SSE_SUBSCRIBERS.discard(queue)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @app.get("/login", include_in_schema=False)
 def login_page():
     return FileResponse(LOGIN_PAGE, headers={"Cache-Control": "no-store"})
@@ -837,6 +924,7 @@ def upsert_profile(
 
     db.commit()
     db.refresh(profile)
+    broadcast_sse("profile_update", {"id": profile.id, "status": profile.status})
     return profile
 
 
@@ -975,6 +1063,7 @@ async def upload_profile_screenshot(
             ) from cleanup_exc
         raise
 
+    broadcast_sse("profile_update", {"id": profile.id, "screenshot_added": True})
     return {
         "ok": True,
         "id": screenshot.id,
@@ -1810,6 +1899,7 @@ def delete_profile(
             status_code=500,
             detail="Profile was deleted, but its screenshot files could not be removed",
         ) from exc
+    broadcast_sse("profile_update", {"id": profile_id, "deleted": True})
     return {"message": "Profile deleted", "profile_id": profile_id}
 
 
@@ -1952,6 +2042,13 @@ def update_profile_status(
 
     if payload.live_logs is not None:
         profile.live_logs = payload.live_logs[-8000:]
+    if payload.current_stage is not None:
+        profile.current_stage = payload.current_stage
+    if payload.captcha_armed is not None:
+        profile.captcha_armed = payload.captcha_armed
+    if payload.poll_ms is not None:
+        profile.poll_ms = payload.poll_ms
+    profile.last_heartbeat_at = datetime.now(timezone.utc)
 
     run_id = payload.active_run_id or profile.active_run_id
     if run_id:
@@ -1980,6 +2077,9 @@ def update_profile_status(
         profile.active_run_id = payload.active_run_id
     if payload.status in ("BOOKED", "STOPPED", "ERROR"):
         profile.active_run_id = None
+        profile.captcha_armed = False
+        profile.poll_ms = None
+        profile.current_stage = payload.status
         finish_run(db, run_id, payload.status)
         release_city_watch_leases(db, profile.id)
 
@@ -2021,6 +2121,18 @@ def update_profile_status(
                 notification_response.id,
             )
     db.refresh(profile)
+    broadcast_sse(
+        "profile_update",
+        {
+            "id": profile.id,
+            "status": profile.status,
+            "current_stage": profile.current_stage,
+            "captcha_armed": profile.captcha_armed,
+            "poll_ms": profile.poll_ms,
+            "event_type": event_type,
+            "has_logs": payload.live_logs is not None,
+        },
+    )
     return profile
 
 
@@ -2059,6 +2171,9 @@ async def start_profile_monitor(
     previous_run_id = profile.active_run_id
     profile.status = "RUNNING"
     profile.active_run_id = None
+    profile.current_stage = "STARTING"
+    profile.captcha_armed = False
+    profile.poll_ms = None
     db.commit()
 
     try:
@@ -2112,6 +2227,7 @@ async def start_profile_monitor(
         if profile.status == "RUNNING":
             profile.status = previous_status
             profile.active_run_id = previous_run_id
+            profile.current_stage = "IDLE"
             db.commit()
         raise
 
@@ -2133,6 +2249,7 @@ async def start_profile_monitor(
             notification_response.id,
         )
     db.refresh(profile)
+    broadcast_sse("profile_update", {"id": profile.id, "status": profile.status, "current_stage": profile.current_stage})
 
     return {
         "message": "Workflow dispatched",
@@ -2156,6 +2273,9 @@ async def stop_profile_monitor(
     run_id_to_cancel = profile.active_run_id
     profile.status = "STOPPED"
     profile.active_run_id = None
+    profile.current_stage = "STOPPED"
+    profile.captcha_armed = False
+    profile.poll_ms = None
     release_city_watch_leases(db, profile.id)
     add_run_event(
         db,
@@ -2179,6 +2299,7 @@ async def stop_profile_monitor(
             notification_response.id,
         )
     db.refresh(profile)
+    broadcast_sse("profile_update", {"id": profile.id, "status": profile.status, "current_stage": profile.current_stage})
 
     cancel_result = None
     if run_id_to_cancel:

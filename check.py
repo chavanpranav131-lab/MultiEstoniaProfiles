@@ -1,5 +1,5 @@
 """
-Estonian MFA booking monitor - v10.1 (150ms Page 3 Loop, Single-Sweep JS Calendar, Safeguarded Time Check, Pre-Armed 2Captcha, Page 3 Screenshots Preserved)
+Estonian MFA booking monitor - v10.2 (150ms Page 3 Loop, Single-Sweep JS Calendar, Live Dashboard Telemetry, Pre-Armed 2Captcha, Page 3 Screenshots Preserved)
 """
 import os, re, sys, threading, time, requests
 from collections import deque
@@ -40,8 +40,21 @@ LIVE_LOG_LOCK = threading.Lock()
 STATUS_UPDATE_LOCK = threading.Lock()
 ROLE = "MASTER"
 DATES_OPEN = False
+CURRENT_STAGE = "STARTING"
+CAPTCHA_ARMED = False
+LAST_POLL_MS = None
 telegram_failed = False
 upload_threads = []
+
+
+def set_telemetry(stage=None, captcha_armed=None, poll_ms=None):
+    global CURRENT_STAGE, CAPTCHA_ARMED, LAST_POLL_MS
+    if stage is not None:
+        CURRENT_STAGE = stage
+    if captcha_armed is not None:
+        CAPTCHA_ARMED = bool(captcha_armed)
+    if poll_ms is not None:
+        LAST_POLL_MS = int(poll_ms)
 
 
 class LiveLogStream:
@@ -190,6 +203,9 @@ def update_backend_status(
         "status": status,
         "active_run_id": ACTIVE_RUN_ID,
         "live_logs": current_live_logs(),
+        "current_stage": CURRENT_STAGE,
+        "captcha_armed": CAPTCHA_ARMED,
+        "poll_ms": LAST_POLL_MS,
         "error_message": error_message,
         "event_type": event_type,
         "message": message,
@@ -215,7 +231,7 @@ def update_backend_status(
 
 
 def publish_live_logs(stop_event):
-    while not stop_event.wait(12):
+    while not stop_event.wait(8):
         try:
             update_backend_status("RUNNING")
         except MonitoringStopped:
@@ -531,6 +547,7 @@ def wait_for_dates_on_page3(page, deadline=None):
     All-active 150ms AJAX calendar poll with generation-guarded background 2Captcha pre-solving.
     Every profile stays armed on Page 3 so when a slot drops, submission fires in ~120ms.
     """
+    set_telemetry(stage="PAGE_3_POLLING", captcha_armed=False)
     last_page3_notice = 0.0
     pre_solved = {"code": None, "id": None, "src": None, "solving": False, "gen": 0}
     pre_lock = threading.Lock()
@@ -554,6 +571,7 @@ def wait_for_dates_on_page3(page, deadline=None):
                             pre_solved["code"] = code
                             pre_solved["id"] = cid
                             pre_solved["src"] = src
+                            set_telemetry(captcha_armed=True)
                 except Exception as exc:
                     print(f"Pre-solve error: {exc}")
                 finally:
@@ -567,9 +585,11 @@ def wait_for_dates_on_page3(page, deadline=None):
     last_full_reload = time.monotonic()
 
     while True:
+        cycle_t0 = time.monotonic()
         ensure_profile_running()
 
         if not is_page3_ready(page):
+            set_telemetry(stage="SESSION_EXPIRED", captcha_armed=False)
             raise SessionExpired(
                 "Session expired or redirected away from Page 3; returning to monitor to re-authenticate."
             )
@@ -586,7 +606,9 @@ def wait_for_dates_on_page3(page, deadline=None):
                     pre_solved["code"] = None
                     pre_solved["id"] = None
                     pre_solved["src"] = None
+                    set_telemetry(stage="PAGE_3_SUBMITTING", captcha_armed=False)
                     return armed
+            set_telemetry(stage="PAGE_3_SUBMITTING", captcha_armed=False)
             return None
         except NoDatesAvailable as no_dates:
             if deadline is not None and time.time() >= deadline:
@@ -619,6 +641,7 @@ def wait_for_dates_on_page3(page, deadline=None):
                     pre_solved["code"] = None
                     pre_solved["id"] = None
                     pre_solved["src"] = None
+                set_telemetry(captcha_armed=False)
                 try:
                     page.reload(wait_until="domcontentloaded", timeout=40000)
                 except PlaywrightTimeoutError as error:
@@ -633,9 +656,13 @@ def wait_for_dates_on_page3(page, deadline=None):
                         page.wait_for_timeout(60)
                 page.wait_for_timeout(150)
 
+            cycle_ms = int((time.monotonic() - cycle_t0) * 1000)
+            set_telemetry(poll_ms=cycle_ms)
+
 
 def autofill_flow(page, service_label, deadline=None):
     ensure_profile_running()
+    set_telemetry(stage="PAGE_1_CAPTCHA", captcha_armed=False)
     page.locator("#broneering_toiming").select_option(label=service_label)
     page.wait_for_timeout(80)
 
@@ -692,6 +719,7 @@ def autofill_flow(page, service_label, deadline=None):
         return False
 
     # Page 2 -> Instant ~15ms JS population -> Immediate Next (zero Page 2 screenshots)
+    set_telemetry(stage="PAGE_2_FILL", captcha_armed=False)
     fill_page2_instant(page, PROFILE)
     click_next(page, "next page", wait_ms=500)
 
@@ -747,10 +775,16 @@ def autofill_flow(page, service_label, deadline=None):
             success_final = True
             break
         elif page1_visible:
+            set_telemetry(stage="SESSION_EXPIRED", captcha_armed=False)
             raise SessionExpired(
                 "Session expired during final submission (redirected to Page 1 without confirmation); re-authenticating."
             )
         elif slot_taken:
+            update_backend_status(
+                "RUNNING",
+                event_type="SLOT_TAKEN",
+                message="Time slot was taken by another applicant during final submission.",
+            )
             remaining_times = page.locator("input[type=checkbox]:not([disabled]):not(:checked)")
             if remaining_times.count() > 0:
                 print("Selected time slot was taken; grabbing next available time slot immediately...")
@@ -788,6 +822,7 @@ def autofill_flow(page, service_label, deadline=None):
         )
         return False
 
+    set_telemetry(stage="BOOKED", captcha_armed=False)
     send_photo(
         page.screenshot(full_page=True),
         "CONFIRMED: Final booking confirmation page",
@@ -800,6 +835,7 @@ def autofill_flow(page, service_label, deadline=None):
 
 
 def load_page(page):
+    set_telemetry(stage="PAGE_1_LOADING", captcha_armed=False)
     for attempt in range(3):
         try:
             ensure_profile_running()
@@ -944,6 +980,7 @@ def main():
                                 except requests.RequestException:
                                     raise
                                 except Exception as e:
+                                    set_telemetry(stage="ERROR", captcha_armed=False)
                                     update_backend_status(
                                         "ERROR",
                                         error_message=str(e),

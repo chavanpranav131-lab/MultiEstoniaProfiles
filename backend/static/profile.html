@@ -35,6 +35,12 @@
             <span class="coordination-badge" id="profile-monitor-role" hidden></span>
           </div>
           <p class="subtitle"><span id="profile-city"></span> <span class="subtitle-divider">·</span> <span id="profile-id"></span></p>
+          <div id="profile-telemetry" class="telemetry-strip" hidden>
+            <span id="profile-stage" class="telemetry-pill"></span>
+            <span id="profile-captcha-state" class="telemetry-pill telemetry-captcha"></span>
+            <span id="profile-poll-ms" class="telemetry-pill telemetry-poll" hidden></span>
+            <span id="profile-heartbeat" class="telemetry-pill" hidden></span>
+          </div>
         </div>
         <div class="detail-toolbar">
           <div class="notification-wrap">
@@ -111,7 +117,7 @@
               <h2>Activity timeline</h2>
             </div>
             <div class="timeline-heading-actions">
-              <span class="live-indicator"><span></span> Live</span>
+              <span id="sse-status" class="sse-badge">Connecting…</span>
               <button
                 id="toggle-activity-timeline"
                 class="text-button"

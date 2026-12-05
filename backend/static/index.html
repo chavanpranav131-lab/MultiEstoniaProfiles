@@ -19,49 +19,53 @@
     <main class="shell">
       <nav class="site-nav" aria-label="Dashboard navigation">
         <a href="#dashboard-overview" aria-current="page">Dashboard</a>
-        <a href="#availability-history">Availability history</a>
-        <a href="#profile-list">Profiles</a>
         <a href="#operations-board">Live operations</a>
+        <a href="#profile-list">Profiles</a>
+        <a href="#availability-history">Availability history</a>
       </nav>
       <header class="topbar">
         <div>
           <p class="eyebrow">AUTOMATION CONTROL</p>
           <h1>Profile dashboard</h1>
-          <p class="subtitle">Manage applicant profiles and monitor each run.</p>
+          <p class="subtitle">Manage applicant profiles and monitor live telemetry in real time.</p>
         </div>
-        <button class="button button-primary" id="add-profile" type="button">
-          <span aria-hidden="true">+</span> Add profile
-        </button>
-        <button class="button button-secondary sign-out-button" type="button">Sign out</button>
-        <div class="notification-wrap">
-          <button class="notification-bell" type="button" aria-label="Notifications" aria-expanded="false">
-            <svg aria-hidden="true" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/></svg>
-            <span class="notification-count" hidden>0</span>
+        <div class="topbar-actions">
+          <button class="button button-start" id="start-all-ready" type="button">Start all ready</button>
+          <button class="button button-stop" id="stop-all-running" type="button">Stop all</button>
+          <button class="button button-primary" id="add-profile" type="button">
+            <span aria-hidden="true">+</span> Add profile
           </button>
-          <div class="notification-menu" hidden>
-            <div class="notification-menu-heading">
-              <strong>Alerts</strong>
-              <button class="text-button mark-notifications-read" type="button">Mark read</button>
+          <button class="button button-secondary sign-out-button" type="button">Sign out</button>
+          <div class="notification-wrap">
+            <button class="notification-bell" type="button" aria-label="Notifications" aria-expanded="false">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/></svg>
+              <span class="notification-count" hidden>0</span>
+            </button>
+            <div class="notification-menu" hidden>
+              <div class="notification-menu-heading">
+                <strong>Alerts</strong>
+                <button class="text-button mark-notifications-read" type="button">Mark read</button>
+              </div>
+              <div class="notification-items"></div>
+              <div class="notification-preferences">
+                <button class="text-button enable-desktop-alerts" type="button">Enable desktop alerts</button>
+                <button class="text-button enable-push-alerts" type="button">Enable push alerts</button>
+                <button class="text-button install-pwa" type="button">How to install</button>
+                <button class="text-button toggle-alert-sound" type="button">Turn sound on</button>
+              </div>
+              <p class="pwa-help" role="status" hidden></p>
+              <fieldset class="alert-rules">
+                <legend>Alert me for</legend>
+                <label><input type="checkbox" data-alert-rule="slot_detected" checked> Slots detected</label>
+                <label><input type="checkbox" data-alert-rule="booked" checked> Booking confirmed</label>
+                <label><input type="checkbox" data-alert-rule="error" checked> Runner errors</label>
+                <label class="quiet-hours-label">Quiet hours
+                  <span><input type="time" id="quiet-start" aria-label="Quiet hours start">
+                  to <input type="time" id="quiet-end" aria-label="Quiet hours end"></span>
+                </label>
+                <button class="text-button save-alert-rules" type="button">Save alert rules</button>
+              </fieldset>
             </div>
-            <div class="notification-items"></div>
-            <div class="notification-preferences">
-              <button class="text-button enable-desktop-alerts" type="button">Enable desktop alerts</button>
-              <button class="text-button enable-push-alerts" type="button">Enable push alerts</button>
-              <button class="text-button install-pwa" type="button">How to install</button>
-              <button class="text-button toggle-alert-sound" type="button">Turn sound on</button>
-            </div>
-            <p class="pwa-help" role="status" hidden></p>
-            <fieldset class="alert-rules">
-              <legend>Alert me for</legend>
-              <label><input type="checkbox" data-alert-rule="slot_detected" checked> Slots detected</label>
-              <label><input type="checkbox" data-alert-rule="booked" checked> Booking confirmed</label>
-              <label><input type="checkbox" data-alert-rule="error" checked> Runner errors</label>
-              <label class="quiet-hours-label">Quiet hours
-                <span><input type="time" id="quiet-start" aria-label="Quiet hours start">
-                to <input type="time" id="quiet-end" aria-label="Quiet hours end"></span>
-              </label>
-              <button class="text-button save-alert-rules" type="button">Save alert rules</button>
-            </fieldset>
           </div>
         </div>
       </header>
@@ -74,6 +78,10 @@
         <div class="summary-card">
           <span class="summary-label">Running</span>
           <strong id="running-count">—</strong>
+        </div>
+        <div class="summary-card">
+          <span class="summary-label">Armed on Page 3</span>
+          <strong id="armed-count">—</strong>
         </div>
         <div class="summary-card">
           <span class="summary-label">Needs attention</span>
@@ -90,9 +98,25 @@
             <p class="eyebrow">LIVE OPERATIONS</p>
             <h2 id="operations-title">Monitor board</h2>
           </div>
-          <span id="board-updated" class="board-updated">Updating…</span>
+          <div class="stream-status-group">
+            <span id="sse-status" class="sse-badge">Connecting…</span>
+            <span id="board-updated" class="board-updated">Updating…</span>
+          </div>
         </div>
         <div id="operations-list" class="operations-list"></div>
+      </section>
+
+      <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+      <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
+      <p class="role-explainer">
+        All-Active Page 3 mode: every running profile stays armed on Page 3 with a pre-solved CAPTCHA for instant parallel booking.
+      </p>
+      <section id="profile-list" class="profile-grid" aria-label="Applicant profiles" aria-live="polite"></section>
+      <section id="empty-state" class="empty-state" hidden>
+        <div class="empty-icon" aria-hidden="true">◎</div>
+        <h2>No profiles yet</h2>
+        <p>Add an applicant profile to get started.</p>
+        <button class="button button-primary" id="empty-add-profile" type="button">Add profile</button>
       </section>
 
       <section class="availability-panel" id="availability-history" aria-labelledby="availability-title">
@@ -154,19 +178,6 @@
         </button>
         <p id="availability-empty" class="timeline-empty">No availability checks have been recorded yet.</p>
         <p class="gallery-notice">Availability is recorded about once per minute while a profile is running. Date/time filters narrow the selected 7, 30, or 90-day window; history starts when the runner first reports checks.</p>
-      </section>
-
-      <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
-      <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
-      <p class="role-explainer">
-        Roles are per city and service. Multiple MASTER badges are expected during the initial or dates-open sprint.
-      </p>
-      <section id="profile-list" class="profile-grid" aria-label="Applicant profiles" aria-live="polite"></section>
-      <section id="empty-state" class="empty-state" hidden>
-        <div class="empty-icon" aria-hidden="true">◎</div>
-        <h2>No profiles yet</h2>
-        <p>Add an applicant profile to get started.</p>
-        <button class="button button-primary" id="empty-add-profile" type="button">Add profile</button>
       </section>
     </main>
 
@@ -265,6 +276,11 @@
             <span class="status-badge"></span>
             <span class="coordination-badge" hidden></span>
           </div>
+        </div>
+        <div class="telemetry-strip" hidden>
+          <span class="telemetry-pill telemetry-stage"></span>
+          <span class="telemetry-pill telemetry-captcha" hidden></span>
+          <span class="telemetry-pill telemetry-poll" hidden></span>
         </div>
         <span class="card-alert-count" hidden></span>
         <div class="readiness-summary">

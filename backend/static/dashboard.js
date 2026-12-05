@@ -12,6 +12,7 @@ let confirmHandler;
 let availabilityOffset = 0;
 let availabilityRequestId = 0;
 let availabilityDetailRequestId = 0;
+let sseRefreshTimer = null;
 const AVAILABILITY_PAGE_SIZE = 100;
 
 async function api(path, options = {}) {
@@ -66,14 +67,29 @@ function closeConfirmation(accepted) {
   }
 }
 
+function formatStageLabel(stage) {
+  if (!stage || stage === "IDLE") return "Idle";
+  return stage.replaceAll("_", " ");
+}
+
 function renderProfiles() {
   profileList.replaceChildren();
   document.querySelector("#empty-state").hidden = profiles.length > 0;
   document.querySelector("#total-count").textContent = profiles.length;
-  document.querySelector("#running-count").textContent =
-    profiles.filter((profile) => profile.status === "RUNNING").length;
+  const runningProfiles = profiles.filter((profile) => profile.status === "RUNNING");
+  const armedProfiles = runningProfiles.filter((profile) => profile.captcha_armed);
+  document.querySelector("#running-count").textContent = runningProfiles.length;
+  document.querySelector("#armed-count").textContent = armedProfiles.length;
   document.querySelector("#attention-count").textContent =
     profiles.filter((profile) => profile.status === "ERROR").length;
+
+  const readyToStart = profiles.filter(
+    (p) => p.status !== "RUNNING" && p.status !== "BOOKED" && !p.active_run_id && p.readiness?.ready,
+  );
+  const startAllBtn = document.querySelector("#start-all-ready");
+  const stopAllBtn = document.querySelector("#stop-all-running");
+  if (startAllBtn) startAllBtn.disabled = readyToStart.length === 0;
+  if (stopAllBtn) stopAllBtn.disabled = runningProfiles.length === 0;
 
   for (const profile of profiles) {
     const card = profileTemplate.content.firstElementChild.cloneNode(true);
@@ -89,17 +105,33 @@ function renderProfiles() {
     card.querySelector(".profile-application").textContent = profile.visa_app_no;
     badge.textContent = profile.status;
     badge.classList.add(`status-${profile.status.toLowerCase()}`);
+
     const roleBadge = card.querySelector(".coordination-badge");
     const monitorRole = profile.status === "RUNNING" ? profile.monitor_role : null;
     roleBadge.hidden = !monitorRole;
     roleBadge.textContent = monitorRole || "";
     roleBadge.classList.toggle("role-master", monitorRole === "MASTER");
     roleBadge.classList.toggle("role-follower", monitorRole === "FOLLOWER");
-    roleBadge.title = monitorRole === "MASTER"
-      ? `MASTER for ${profile.city} / ${profile.service_match}. Multiple profiles may be MASTER during the initial or dates-open sprint.`
-      : monitorRole === "FOLLOWER"
-        ? `FOLLOWER for ${profile.city} / ${profile.service_match}. Waiting for the active MASTER or a dates-open signal.`
-        : "";
+
+    const telemetryStrip = card.querySelector(".telemetry-strip");
+    if (profile.status === "RUNNING") {
+      telemetryStrip.hidden = false;
+      const stagePill = card.querySelector(".telemetry-stage");
+      stagePill.textContent = formatStageLabel(profile.current_stage);
+      const captchaPill = card.querySelector(".telemetry-captcha");
+      captchaPill.hidden = false;
+      captchaPill.textContent = profile.captcha_armed ? "CAPTCHA ARMED" : "Solving CAPTCHA";
+      captchaPill.classList.toggle("is-armed", Boolean(profile.captcha_armed));
+      const pollPill = card.querySelector(".telemetry-poll");
+      if (typeof profile.poll_ms === "number" && profile.poll_ms > 0) {
+        pollPill.hidden = false;
+        pollPill.textContent = `${profile.poll_ms}ms poll`;
+      } else {
+        pollPill.hidden = true;
+      }
+    } else {
+      telemetryStrip.hidden = true;
+    }
 
     const readiness = profile.readiness;
     const readinessPercent = card.querySelector(".readiness-score");
@@ -111,9 +143,15 @@ function renderProfiles() {
     card.querySelector(".readiness-caption").textContent = issueCount
       ? `${issueCount} readiness check${issueCount === 1 ? "" : "s"} need attention`
       : "Ready to start";
-    card.querySelector(".profile-last-activity").textContent = profile.last_activity_at
+
+    const heartbeatText = profile.last_heartbeat_at
+      ? `Heartbeat: ${new Date(profile.last_heartbeat_at).toLocaleTimeString()}`
+      : null;
+    const activityText = profile.last_activity_at
       ? `Last activity: ${new Date(profile.last_activity_at).toLocaleString()}`
       : "No recorded activity yet";
+    card.querySelector(".profile-last-activity").textContent =
+      profile.status === "RUNNING" && heartbeatText ? `${heartbeatText} · ${activityText}` : activityText;
 
     const unreadCount = window.profileNotifications.getUnreadCount(profile.id);
     const alertBadge = card.querySelector(".card-alert-count");
@@ -191,8 +229,12 @@ function renderOperations() {
     const name = document.createElement("strong");
     name.textContent = `${profile.first_name} ${profile.surname}`.trim();
     const state = document.createElement("span");
-    const runLabel = profile.active_run_id ? ` · Run ${profile.active_run_id}` : "";
-    state.textContent = `${profile.status}${runLabel}`;
+    const stagePart = profile.status === "RUNNING" && profile.current_stage
+      ? ` · ${formatStageLabel(profile.current_stage)}`
+      : "";
+    const armedPart = profile.status === "RUNNING" && profile.captcha_armed ? " · ARMED" : "";
+    const pollPart = profile.status === "RUNNING" && profile.poll_ms ? ` · ${profile.poll_ms}ms` : "";
+    state.textContent = `${profile.status}${stagePart}${armedPart}${pollPart}`;
     const link = document.createElement("a");
     link.className = "operation-open";
     link.href = `/profile/${encodeURIComponent(profile.id)}`;
@@ -216,6 +258,33 @@ async function refreshProfiles() {
   } catch (error) {
     showToast(`Could not load profiles: ${error.message}`, "error");
   }
+}
+
+function connectEventStream() {
+  const sseBadge = document.querySelector("#sse-status");
+  if (!window.EventSource) {
+    if (sseBadge) sseBadge.textContent = "Polling";
+    return;
+  }
+  const source = new EventSource("/api/events/stream");
+  source.addEventListener("connected", () => {
+    if (sseBadge) {
+      sseBadge.textContent = "Live SSE";
+      sseBadge.classList.add("is-connected");
+      sseBadge.classList.remove("is-disconnected");
+    }
+  });
+  source.addEventListener("profile_update", () => {
+    clearTimeout(sseRefreshTimer);
+    sseRefreshTimer = setTimeout(refreshProfiles, 200);
+  });
+  source.onerror = () => {
+    if (sseBadge) {
+      sseBadge.textContent = "Reconnecting…";
+      sseBadge.classList.remove("is-connected");
+      sseBadge.classList.add("is-disconnected");
+    }
+  };
 }
 
 function svgElement(name, attributes = {}) {
@@ -245,7 +314,7 @@ async function showAvailabilityDetail(bucket, profileId) {
   title.textContent = `${bucket.date} · ${bucket.city}`;
   const close = document.createElement("button");
   close.type = "button";
-  close.className = "button button-quiet";
+  close.className = "button button-secondary";
   close.textContent = "Close details";
   close.addEventListener("click", () => {
     panel.hidden = true;
@@ -326,7 +395,7 @@ async function showAvailabilityDetail(bucket, profileId) {
 
   const more = document.createElement("button");
   more.type = "button";
-  more.className = "button button-quiet availability-check-more";
+  more.className = "button button-secondary availability-check-more";
   more.textContent = "Load more checks";
   more.hidden = true;
   more.addEventListener("click", () => {
@@ -421,11 +490,11 @@ async function refreshAvailabilityHistory({ append = false } = {}) {
               stroke: colors[cityIndex % colors.length],
               tabindex: "0",
               role: "button",
-              "aria-label": `${point.row.date}, ${cityName}: ${point.row.available_checks} available checks out of ${point.row.checks}. First check ${formatObservationTime(point.row.first_observed_at)}. Last check ${formatObservationTime(point.row.last_observed_at)}. Activate for individual checks.`,
+              "aria-label": `${point.row.date}, ${cityName}: ${point.row.available_checks} available checks out of ${point.row.checks}.`,
             });
             const title = svgElement("title");
             title.textContent =
-              `${point.row.date} · ${cityName}: ${point.row.available_checks} available checks, ${point.row.checks} total checks · first ${formatObservationTime(point.row.first_observed_at)} · last ${formatObservationTime(point.row.last_observed_at)} · ${point.row.services.join(", ") || "No options"}`;
+              `${point.row.date} · ${cityName}: ${point.row.available_checks} available checks, ${point.row.checks} total checks · ${point.row.services.join(", ") || "No options"}`;
             marker.append(title);
             marker.addEventListener("click", () => showAvailabilityDetail(point.row, profileId));
             marker.addEventListener("keydown", (event) => {
@@ -609,6 +678,51 @@ async function startProfile(profile) {
   if (confirmed) await runAction(profile, "start");
 }
 
+async function startAllReady() {
+  const targets = profiles.filter(
+    (p) => p.status !== "RUNNING" && p.status !== "BOOKED" && !p.active_run_id && p.readiness?.ready,
+  );
+  if (!targets.length) return;
+  const confirmed = await confirmAction({
+    title: `Start ${targets.length} ready profile${targets.length === 1 ? "" : "s"}?`,
+    message: "This dispatches live workflows in parallel for all ready profiles.",
+    checklist: targets.map((p) => [p.id, `${p.first_name} ${p.surname} · ${p.city}`]),
+    acceptText: `Start ${targets.length} profile${targets.length === 1 ? "" : "s"}`,
+  });
+  if (!confirmed) return;
+  for (const profile of targets) {
+    try {
+      await api(`/api/start/${encodeURIComponent(profile.id)}`, { method: "POST" });
+    } catch (error) {
+      showToast(`Could not start ${profile.id}: ${error.message}`, "error");
+    }
+  }
+  showToast(`Dispatched ${targets.length} profile${targets.length === 1 ? "" : "s"}.`);
+  await refreshProfiles();
+}
+
+async function stopAllRunning() {
+  const targets = profiles.filter((p) => p.status === "RUNNING" || Boolean(p.active_run_id));
+  if (!targets.length) return;
+  const confirmed = await confirmAction({
+    title: `Stop ${targets.length} running profile${targets.length === 1 ? "" : "s"}?`,
+    message: "This cancels all active GitHub Actions runs immediately.",
+    checklist: targets.map((p) => [p.id, `${p.first_name} ${p.surname}`]),
+    acceptText: "Stop all",
+    danger: true,
+  });
+  if (!confirmed) return;
+  for (const profile of targets) {
+    try {
+      await api(`/api/stop/${encodeURIComponent(profile.id)}`, { method: "POST" });
+    } catch (error) {
+      showToast(`Could not stop ${profile.id}: ${error.message}`, "error");
+    }
+  }
+  showToast(`Stopped ${targets.length} profile${targets.length === 1 ? "" : "s"}.`);
+  await refreshProfiles();
+}
+
 async function runAction(profile, action) {
   const verb = action === "start" ? "start" : "stop";
   const path = `/api/${verb}/${encodeURIComponent(profile.id)}`;
@@ -642,6 +756,8 @@ async function deleteProfile(profile) {
 
 document.querySelector("#add-profile").addEventListener("click", () => openDialog());
 document.querySelector("#empty-add-profile").addEventListener("click", () => openDialog());
+document.querySelector("#start-all-ready").addEventListener("click", startAllReady);
+document.querySelector("#stop-all-running").addEventListener("click", stopAllRunning);
 document.querySelector("#refresh").addEventListener("click", refreshProfiles);
 document.querySelector("#history-days").addEventListener("change", refreshAvailabilityHistory);
 document.querySelector("#history-profile").addEventListener("change", refreshAvailabilityHistory);
@@ -683,5 +799,6 @@ noteText.addEventListener("input", updateNoteCount);
 window.addEventListener("profile-notifications-updated", renderProfiles);
 refreshProfiles();
 refreshAvailabilityHistory();
-setInterval(refreshProfiles, 10000);
+connectEventStream();
+setInterval(refreshProfiles, 15000);
 setInterval(refreshAvailabilityHistory, 60000);

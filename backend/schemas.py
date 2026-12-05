@@ -33,6 +33,10 @@ class ProfileResponse(BaseModel):
     note_text: str
     status: str
     active_run_id: Optional[str] = None
+    current_stage: str = "IDLE"
+    captcha_armed: bool = False
+    poll_ms: Optional[int] = None
+    last_heartbeat_at: Optional[datetime] = None
 
     model_config = {"from_attributes": True}
 
@@ -100,10 +104,14 @@ class StatusUpdateRequest(BaseModel):
     status: Literal["BOOKED", "ERROR", "RUNNING", "STOPPED"]
     active_run_id: Optional[str] = None
     live_logs: Optional[str] = Field(default=None, max_length=8000)
+    current_stage: Optional[str] = Field(default=None, max_length=60)
+    captcha_armed: Optional[bool] = None
+    poll_ms: Optional[int] = Field(default=None, ge=0, le=60000)
     error_message: Optional[str] = None
     event_type: Optional[
         Literal[
             "SLOT_DETECTED",
+            "SLOT_TAKEN",
             "NO_DATES_YET",
             "SESSION_EXPIRED",
             "CAPTCHA_SOLVED",

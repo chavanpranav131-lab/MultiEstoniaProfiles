@@ -21,6 +21,10 @@ class Profile(Base):
     status = Column(String(20), nullable=False, default="STOPPED")  # STOPPED | RUNNING | BOOKED | ERROR
     active_run_id = Column(String(100), nullable=True)
     live_logs = Column(String(8000), nullable=False, default="")
+    current_stage = Column(String(60), nullable=False, default="IDLE")
+    captcha_armed = Column(Boolean, nullable=False, default=False)
+    poll_ms = Column(Integer, nullable=True)
+    last_heartbeat_at = Column(DateTime(timezone=True), nullable=True)
 
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     screenshots = relationship(

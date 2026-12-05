@@ -19,6 +19,7 @@ let lastRunsFingerprint = "";
 let logsPollTimer = null;
 let logsFetchInFlight = false;
 let logsCompletedAt = 0;
+let sseRefreshTimer = null;
 
 async function api(path, options = {}) {
   const response = await fetch(path, {
@@ -83,6 +84,38 @@ function setStatus(status) {
     status === "RUNNING" || Boolean(profile.active_run_id);
 }
 
+function renderTelemetry() {
+  const strip = document.querySelector("#profile-telemetry");
+  if (!strip) return;
+  if (profile.status !== "RUNNING") {
+    strip.hidden = true;
+    return;
+  }
+  strip.hidden = false;
+  const stageEl = document.querySelector("#profile-stage");
+  const captchaEl = document.querySelector("#profile-captcha-state");
+  const pollEl = document.querySelector("#profile-poll-ms");
+  const heartbeatEl = document.querySelector("#profile-heartbeat");
+
+  stageEl.textContent = (profile.current_stage || "RUNNING").replaceAll("_", " ");
+  captchaEl.textContent = profile.captcha_armed ? "CAPTCHA ARMED" : "Solving CAPTCHA";
+  captchaEl.classList.toggle("is-armed", Boolean(profile.captcha_armed));
+
+  if (typeof profile.poll_ms === "number" && profile.poll_ms > 0) {
+    pollEl.hidden = false;
+    pollEl.textContent = `${profile.poll_ms}ms poll`;
+  } else {
+    pollEl.hidden = true;
+  }
+
+  if (profile.last_heartbeat_at) {
+    heartbeatEl.hidden = false;
+    heartbeatEl.textContent = `Heartbeat ${new Date(profile.last_heartbeat_at).toLocaleTimeString()}`;
+  } else {
+    heartbeatEl.hidden = true;
+  }
+}
+
 function renderProfile() {
   document.querySelector("#profile-name").textContent = `${profile.first_name} ${profile.surname}`.trim();
   document.querySelector("#profile-city").textContent = profile.city;
@@ -95,11 +128,8 @@ function renderProfile() {
   roleBadge.textContent = monitorRole || "";
   roleBadge.classList.toggle("role-master", monitorRole === "MASTER");
   roleBadge.classList.toggle("role-follower", monitorRole === "FOLLOWER");
-  roleBadge.title = monitorRole === "MASTER"
-    ? `MASTER for ${profile.city} / ${profile.service_match}. Multiple profiles may be MASTER during the initial or dates-open sprint.`
-    : monitorRole === "FOLLOWER"
-      ? `FOLLOWER for ${profile.city} / ${profile.service_match}. Waiting for the active MASTER or a dates-open signal.`
-      : "";
+
+  renderTelemetry();
   renderScreenshots();
   renderReadiness(profile.readiness);
   document.querySelector("#download-report").href =
@@ -270,7 +300,7 @@ async function deleteScreenshot(shot) {
 
 function timelineCategory(eventType) {
   if (["CAPTCHA_SOLVED", "CAPTCHA_RETRY"].includes(eventType)) return "captcha";
-  if (["SLOT_DETECTED", "NO_DATES_YET"].includes(eventType)) return "availability";
+  if (["SLOT_DETECTED", "SLOT_TAKEN", "NO_DATES_YET"].includes(eventType)) return "availability";
   if (eventType === "BOOKED") return "booking";
   if (["ERROR", "SESSION_EXPIRED"].includes(eventType)) return "errors";
   if (["BOT_STARTED", "BOT_STOPPED", "RUNNING", "STOPPED"].includes(eventType)) {
@@ -357,6 +387,46 @@ async function refreshTimeline() {
   } catch (error) {
     console.error("Could not load profile activity:", error);
   }
+}
+
+function connectEventStream() {
+  const sseBadge = document.querySelector("#sse-status");
+  if (!window.EventSource) {
+    if (sseBadge) sseBadge.textContent = "Polling";
+    return;
+  }
+  const source = new EventSource("/api/events/stream");
+  source.addEventListener("connected", () => {
+    if (sseBadge) {
+      sseBadge.textContent = "Live SSE";
+      sseBadge.classList.add("is-connected");
+      sseBadge.classList.remove("is-disconnected");
+    }
+  });
+  source.addEventListener("profile_update", (event) => {
+    try {
+      const data = JSON.parse(event.data || "{}");
+      if (data.id && data.id !== profileId) return;
+      clearTimeout(sseRefreshTimer);
+      sseRefreshTimer = setTimeout(() => {
+        refreshProfile();
+        refreshTimeline();
+        const logsPanel = document.querySelector("#github-logs-panel");
+        if (logsPanel?.open && data.has_logs) {
+          fetchGithubLogs();
+        }
+      }, 200);
+    } catch {
+      // Ignore malformed SSE frames
+    }
+  });
+  source.onerror = () => {
+    if (sseBadge) {
+      sseBadge.textContent = "Reconnecting…";
+      sseBadge.classList.remove("is-connected");
+      sseBadge.classList.add("is-disconnected");
+    }
+  };
 }
 
 async function clearTimeline() {
@@ -813,6 +883,7 @@ document.querySelector("#close-screenshot").addEventListener("click", () => {
 refreshProfile();
 refreshTimeline();
 refreshRuns();
+connectEventStream();
 setInterval(refreshProfile, 15000);
-setInterval(refreshTimeline, 10000);
+setInterval(refreshTimeline, 15000);
 setInterval(refreshRuns, 30000);
