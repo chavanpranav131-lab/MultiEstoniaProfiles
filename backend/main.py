@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import hmac
+import json
 import logging
 import os
 import re
@@ -8,22 +9,23 @@ import secrets
 import shutil
 import time
 import uuid
-import zipfile
 from datetime import datetime, timedelta, timezone
 from email.utils import parseaddr
 from io import BytesIO
 from pathlib import Path
 from typing import BinaryIO, Optional
 from urllib.parse import quote, unquote, urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import cloudinary
 import cloudinary.exceptions
 import cloudinary.uploader
 import httpx
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pywebpush import WebPushException, webpush
 from sqlalchemy import func, inspect, text
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -39,7 +41,7 @@ from dashboard_auth import (
     require_same_origin,
     verify_password,
 )
-from database import Base, engine, get_db
+from database import Base, SessionLocal, engine, get_db
 from models import (
     AlertPreference,
     AvailabilityObservation,
@@ -50,6 +52,7 @@ from models import (
     ProfileRun,
     ProfileRunEvent,
     ProfileScreenshot,
+    PushSubscription,
 )
 from schemas import (
     AlertPreferenceResponse,
@@ -63,6 +66,9 @@ from schemas import (
     ProfileNotificationResponse,
     ProfileResponse,
     ProfileRunResponse,
+    PushSubscriptionCreate,
+    PushSubscriptionDelete,
+    PushSubscriptionStored,
     RunnerProfileResponse,
     StatusUpdateRequest,
 )
@@ -89,23 +95,6 @@ def migrate_screenshot_storage_column() -> None:
 
 
 migrate_screenshot_storage_column()
-
-
-def migrate_profile_live_logs_column() -> None:
-    columns = {
-        column["name"] for column in inspect(engine).get_columns("profiles")
-    }
-    if "live_logs" not in columns:
-        with engine.begin() as connection:
-            connection.execute(
-                text(
-                    "ALTER TABLE profiles "
-                    "ADD COLUMN live_logs VARCHAR(8000) NOT NULL DEFAULT ''"
-                )
-            )
-
-
-migrate_profile_live_logs_column()
 
 
 def migrate_city_watch_empty_confirmed_column() -> None:
@@ -172,6 +161,9 @@ GH_OWNER = os.getenv("GH_OWNER", "")
 GH_REPO = os.getenv("GH_REPO", "")
 GH_WORKFLOW_FILE = os.getenv("GH_WORKFLOW_FILE", "check.yml")
 GH_REF = os.getenv("GH_REF", "main")
+PUSH_VAPID_PUBLIC_KEY = os.getenv("PUSH_VAPID_PUBLIC_KEY", "").strip()
+PUSH_VAPID_PRIVATE_KEY = os.getenv("PUSH_VAPID_PRIVATE_KEY", "").strip()
+PUSH_VAPID_SUBJECT = os.getenv("PUSH_VAPID_SUBJECT", "").strip()
 logger = logging.getLogger(__name__)
 
 
@@ -205,38 +197,123 @@ def github_headers() -> dict:
     }
 
 
-def github_log_text(response: httpx.Response) -> Optional[str]:
-    content = response.content
-    if not content:
-        return None
-
-    log_text = ""
-    try:
-        with zipfile.ZipFile(BytesIO(content)) as archive:
-            text_files = [
-                name for name in archive.namelist()
-                if not name.endswith("/")
-            ]
-            log_text = "\n".join(
-                archive.read(name).decode("utf-8", errors="replace")
-                for name in text_files
-            )
-    except zipfile.BadZipFile:
-        log_text = response.text
-
-    if not log_text.strip():
-        return None
-    return "\n".join(log_text.splitlines()[-250:])[-20000:]
-
-
-def add_notification(db: Session, profile_id: str, event_type: str, message: str):
-    db.add(
-        ProfileNotification(
-            profile_id=profile_id,
-            event_type=event_type,
-            message=message[:500],
-        )
+def add_notification(
+    db: Session,
+    profile_id: str,
+    event_type: str,
+    message: str,
+) -> ProfileNotification:
+    notification = ProfileNotification(
+        profile_id=profile_id,
+        event_type=event_type,
+        message=message[:500],
     )
+    db.add(notification)
+    return notification
+
+
+PUSH_ALERT_PREFERENCES = {
+    "SLOT_DETECTED": "slot_detected",
+    "BOOKED": "booked",
+    "ERROR": "error",
+}
+
+
+def push_is_enabled(
+    event_type: str,
+    preferences: Optional[AlertPreferenceResponse],
+) -> bool:
+    event_preference = PUSH_ALERT_PREFERENCES.get(event_type)
+    if not event_preference:
+        return False
+    if preferences and not getattr(preferences, event_preference):
+        return False
+    if not preferences or not preferences.quiet_start or not preferences.quiet_end:
+        return True
+
+    try:
+        current_time = datetime.now(ZoneInfo(preferences.timezone or "UTC")).strftime("%H:%M")
+    except (ValueError, ZoneInfoNotFoundError):
+        logger.warning(
+            "Invalid alert-preference timezone %r; skipping push notification",
+            preferences.timezone,
+        )
+        return False
+    start = preferences.quiet_start
+    end = preferences.quiet_end
+    if start == end:
+        return True
+    if start < end:
+        return not start <= current_time < end
+    return not (current_time >= start or current_time < end)
+
+
+def send_push_for_notification(notification_id: int) -> None:
+    if not (
+        PUSH_VAPID_PUBLIC_KEY
+        and PUSH_VAPID_PRIVATE_KEY
+        and PUSH_VAPID_SUBJECT
+    ):
+        return
+
+    with SessionLocal() as db:
+        notification_record = (
+            db.query(ProfileNotification)
+            .filter(ProfileNotification.id == notification_id)
+            .first()
+        )
+        if not notification_record:
+            return
+        notification = ProfileNotificationResponse.model_validate(notification_record)
+        preference_record = db.query(AlertPreference).filter(AlertPreference.id == 1).first()
+        preferences = (
+            AlertPreferenceResponse.model_validate(preference_record)
+            if preference_record
+            else None
+        )
+        if not push_is_enabled(notification.event_type, preferences):
+            return
+
+        payload = json.dumps(
+            {
+                "title": notification.event_type.replace("_", " "),
+                "body": notification.message,
+                "url": f"/profile/{quote(notification.profile_id, safe='')}",
+                "tag": f"profile-event-{notification.id}",
+            }
+        )
+        subscription_records = db.query(PushSubscription).all()
+        for subscription_record in subscription_records:
+            subscription = PushSubscriptionStored.model_validate(subscription_record)
+            try:
+                webpush(
+                    subscription_info={
+                        "endpoint": subscription.endpoint,
+                        "keys": {
+                            "p256dh": subscription.p256dh,
+                            "auth": subscription.auth,
+                        },
+                    },
+                    data=payload,
+                    vapid_private_key=PUSH_VAPID_PRIVATE_KEY,
+                    vapid_claims={"sub": PUSH_VAPID_SUBJECT},
+                    ttl=60,
+                )
+            except WebPushException as exc:
+                if exc.response and exc.response.status_code in (404, 410):
+                    db.delete(subscription_record)
+                    db.commit()
+                    continue
+                logger.warning(
+                    "Web push delivery failed for subscription %s: %s",
+                    subscription.id,
+                    exc,
+                )
+            except Exception:
+                logger.exception(
+                    "Unexpected web push delivery failure for subscription %s",
+                    subscription.id,
+                )
 
 
 def add_run_event(
@@ -615,6 +692,15 @@ def dashboard_coordination_roles(
 @app.get("/login", include_in_schema=False)
 def login_page():
     return FileResponse(LOGIN_PAGE, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/manifest.webmanifest", include_in_schema=False)
+def pwa_manifest():
+    return FileResponse(
+        STATIC_DIR / "manifest.webmanifest",
+        media_type="application/manifest+json",
+        headers={"Cache-Control": "no-cache"},
+    )
 
 
 @app.get("/api/auth/me")
@@ -1159,6 +1245,68 @@ def save_alert_preferences(
     return preferences
 
 
+@app.get("/api/push/config")
+def push_configuration(
+    _: DashboardSession = Depends(require_dashboard),
+):
+    configured = bool(
+        PUSH_VAPID_PUBLIC_KEY
+        and PUSH_VAPID_PRIVATE_KEY
+        and PUSH_VAPID_SUBJECT
+    )
+    return {
+        "enabled": configured,
+        "public_key": PUSH_VAPID_PUBLIC_KEY if configured else None,
+    }
+
+
+@app.post("/api/push/subscriptions")
+def save_push_subscription(
+    payload: PushSubscriptionCreate,
+    request: Request,
+    _: DashboardSession = Depends(require_dashboard),
+    db: Session = Depends(get_db),
+):
+    require_same_origin(request)
+    if not (
+        PUSH_VAPID_PUBLIC_KEY
+        and PUSH_VAPID_PRIVATE_KEY
+        and PUSH_VAPID_SUBJECT
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail="Web push is not configured on the server.",
+        )
+
+    subscription = (
+        db.query(PushSubscription)
+        .filter(PushSubscription.endpoint == payload.endpoint)
+        .first()
+    )
+    if not subscription:
+        subscription = PushSubscription(endpoint=payload.endpoint)
+        db.add(subscription)
+    subscription.p256dh = payload.keys.p256dh
+    subscription.auth = payload.keys.auth
+    db.commit()
+    return {"enabled": True}
+
+
+@app.delete("/api/push/subscriptions")
+def remove_push_subscription(
+    payload: PushSubscriptionDelete,
+    request: Request,
+    _: DashboardSession = Depends(require_dashboard),
+    db: Session = Depends(get_db),
+):
+    require_same_origin(request)
+    db.query(PushSubscription).filter(
+        PushSubscription.endpoint == payload.endpoint
+    ).delete(synchronize_session=False)
+    db.commit()
+    return {"enabled": False}
+
+
 @app.get("/api/availability/history")
 def availability_history(
     days: int = Query(default=30, ge=1, le=90),
@@ -1286,97 +1434,6 @@ def profile_runs(
         .limit(limit)
         .all()
     )
-
-
-@app.get("/api/profiles/{profile_id}/github-logs")
-async def get_profile_github_logs(
-    profile_id: str,
-    _: DashboardSession = Depends(require_dashboard),
-    db: Session = Depends(get_db),
-):
-    profile = db.query(Profile).filter(Profile.id == profile_id).first()
-    if not profile:
-        raise HTTPException(status_code=404, detail="Profile not found")
-
-    run_id = profile.active_run_id
-    if not run_id:
-        latest_run = (
-            db.query(ProfileRun)
-            .filter(ProfileRun.profile_id == profile_id)
-            .order_by(ProfileRun.started_at.desc())
-            .first()
-        )
-        run_id = latest_run.run_id if latest_run else None
-    if not run_id:
-        raise HTTPException(status_code=404, detail="No workflow run found for this profile")
-    if not re.fullmatch(r"\d{1,30}", run_id):
-        raise HTTPException(status_code=409, detail="The stored run ID is not a GitHub Actions run ID")
-
-    repository_url = f"https://api.github.com/repos/{GH_OWNER}/{GH_REPO}"
-    jobs_url = f"{repository_url}/actions/runs/{run_id}/jobs"
-    headers = github_headers()
-    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-        jobs_response = await client.get(jobs_url, headers=headers)
-        if jobs_response.status_code != 200:
-            logger.warning(
-                "GitHub jobs API returned %s for profile %s run %s",
-                jobs_response.status_code,
-                profile_id,
-                run_id,
-            )
-            raise HTTPException(
-                status_code=502,
-                detail=f"GitHub could not return job status (HTTP {jobs_response.status_code}).",
-            )
-
-        jobs = jobs_response.json().get("jobs", [])
-        if not jobs:
-            return {
-                "run_id": run_id,
-                "job_id": None,
-                "html_url": f"https://github.com/{GH_OWNER}/{GH_REPO}/actions/runs/{run_id}",
-                "status": "queued",
-                "conclusion": None,
-                "steps": [],
-                "logs": profile.live_logs or "Waiting for GitHub runner to start...",
-                "logs_available": False,
-            }
-
-        job = jobs[0]
-        steps = [
-            {
-                "name": step.get("name", "Unnamed step"),
-                "status": step.get("status", "unknown"),
-                "conclusion": step.get("conclusion"),
-                "number": step.get("number"),
-            }
-            for step in job.get("steps", [])
-        ]
-        log_text = None
-        if job.get("status") == "completed":
-            logs_url = f"{repository_url}/actions/jobs/{job['id']}/logs"
-            logs_response = await client.get(logs_url, headers=headers)
-            if logs_response.status_code == 200:
-                log_text = github_log_text(logs_response)
-            elif logs_response.status_code not in (202, 404):
-                logger.warning(
-                    "GitHub logs API returned %s for profile %s job %s",
-                    logs_response.status_code,
-                    profile_id,
-                    job["id"],
-                )
-
-    return {
-        "run_id": run_id,
-        "job_id": job.get("id"),
-        "html_url": job.get("html_url")
-        or f"https://github.com/{GH_OWNER}/{GH_REPO}/actions/runs/{run_id}",
-        "status": job.get("status"),
-        "conclusion": job.get("conclusion"),
-        "steps": steps,
-        "logs": log_text or profile.live_logs or "No console output has been reported yet.",
-        "logs_available": bool(log_text),
-    }
 
 
 @app.get("/api/profiles/{profile_id}/report")
@@ -1749,6 +1806,7 @@ def get_city_watch_status(
 @app.post("/api/profile/status", response_model=ProfileResponse)
 def update_profile_status(
     payload: StatusUpdateRequest,
+    background_tasks: BackgroundTasks,
     _: None = Depends(verify_bearer_token),
     db: Session = Depends(get_db),
 ):
@@ -1758,9 +1816,6 @@ def update_profile_status(
 
     if payload.status == "RUNNING" and profile.status != "RUNNING":
         raise HTTPException(status_code=409, detail="Profile is no longer RUNNING")
-
-    if payload.live_logs is not None:
-        profile.live_logs = payload.live_logs[-8000:]
 
     run_id = payload.active_run_id or profile.active_run_id
     if run_id:
@@ -1805,6 +1860,7 @@ def update_profile_status(
 
     event_type = payload.event_type
     event_message = payload.message
+    notification = None
     if event_type is None and payload.status == "BOOKED":
         event_type = "BOOKED"
         event_message = event_message or "Appointment booking confirmed."
@@ -1813,7 +1869,7 @@ def update_profile_status(
         event_message = event_message or payload.error_message or "The runner reported an error."
     if event_type:
         event_message = event_message or event_type.replace("_", " ").title()
-        add_notification(
+        notification = add_notification(
             db,
             profile.id,
             event_type,
@@ -1821,6 +1877,13 @@ def update_profile_status(
         )
 
     db.commit()
+    if notification:
+        notification_response = ProfileNotificationResponse.model_validate(notification)
+        if notification_response.event_type in PUSH_ALERT_PREFERENCES:
+            background_tasks.add_task(
+                send_push_for_notification,
+                notification_response.id,
+            )
     db.refresh(profile)
     return profile
 
@@ -1828,6 +1891,7 @@ def update_profile_status(
 @app.post("/api/start/{profile_id}")
 async def start_profile_monitor(
     profile_id: str,
+    background_tasks: BackgroundTasks,
     _: DashboardSession = Depends(require_dashboard),
     db: Session = Depends(get_db),
 ):
@@ -1919,13 +1983,19 @@ async def start_profile_monitor(
     if profile.status == "RUNNING" and run_id:
         profile.active_run_id = run_id
         add_run_event(db, profile, run_id, "BOT_STARTED", "Workflow dispatched; runner starting.")
-    add_notification(
+    notification = add_notification(
         db,
         profile.id,
         "BOT_STARTED",
         "Workflow dispatched; monitoring is starting.",
     )
     db.commit()
+    notification_response = ProfileNotificationResponse.model_validate(notification)
+    if notification_response.event_type in PUSH_ALERT_PREFERENCES:
+        background_tasks.add_task(
+            send_push_for_notification,
+            notification_response.id,
+        )
     db.refresh(profile)
 
     return {
@@ -1939,6 +2009,7 @@ async def start_profile_monitor(
 @app.post("/api/stop/{profile_id}")
 async def stop_profile_monitor(
     profile_id: str,
+    background_tasks: BackgroundTasks,
     _: DashboardSession = Depends(require_dashboard),
     db: Session = Depends(get_db),
 ):
@@ -1958,8 +2029,19 @@ async def stop_profile_monitor(
         "Stop requested from the dashboard.",
     )
     finish_run(db, run_id_to_cancel, "STOPPED")
-    add_notification(db, profile.id, "BOT_STOPPED", "Stop requested from the dashboard.")
+    notification = add_notification(
+        db,
+        profile.id,
+        "BOT_STOPPED",
+        "Stop requested from the dashboard.",
+    )
     db.commit()
+    notification_response = ProfileNotificationResponse.model_validate(notification)
+    if notification_response.event_type in PUSH_ALERT_PREFERENCES:
+        background_tasks.add_task(
+            send_push_for_notification,
+            notification_response.id,
+        )
     db.refresh(profile)
 
     cancel_result = None

@@ -4,9 +4,14 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#f5f7fb">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
     <title>Applicant profile</title>
+    <link rel="manifest" href="/manifest.webmanifest">
+    <link rel="apple-touch-icon" href="/icons/icon-192.png">
     <link rel="stylesheet" href="/dashboard.css">
     <script src="/auth.js" defer></script>
+    <script src="/pwa.js" defer></script>
     <script src="/notifications.js" defer></script>
     <script src="/profile.js" defer></script>
   </head>
@@ -45,8 +50,11 @@
               <div class="notification-items"></div>
               <div class="notification-preferences">
                 <button class="text-button enable-desktop-alerts" type="button">Enable desktop alerts</button>
+                <button class="text-button enable-push-alerts" type="button">Enable push alerts</button>
+                <button class="text-button install-pwa" type="button">How to install</button>
                 <button class="text-button toggle-alert-sound" type="button">Turn sound on</button>
               </div>
+              <p class="pwa-help" role="status" hidden></p>
               <fieldset class="alert-rules">
                 <legend>Alert me for</legend>
                 <label><input type="checkbox" data-alert-rule="slot_detected" checked> Slots detected</label>
@@ -64,7 +72,6 @@
           <button class="button button-stop" id="stop-profile" type="button">Stop</button>
           <button class="button button-secondary" id="edit-profile" type="button">Edit</button>
           <a class="button button-secondary" id="download-report" href="#">Download report</a>
-          <button class="button button-secondary" id="btn-live-logs" type="button">Live logs</button>
           <button class="button button-danger" id="delete-profile" type="button">Delete</button>
           <button class="button button-secondary sign-out-button" type="button">Sign out</button>
         </div>
@@ -199,26 +206,6 @@
           <button id="delete-screenshot" class="button button-danger" type="button">Delete image</button>
           <a id="screenshot-download" class="button button-secondary" href="#" download>Download image</a>
         </footer>
-      </div>
-    </dialog>
-
-    <dialog id="github-logs-panel" class="profile-dialog github-logs-dialog">
-      <div class="confirm-content">
-        <header class="dialog-header">
-          <div>
-            <p class="eyebrow">GITHUB ACTIONS</p>
-            <h2>Runner steps &amp; console output</h2>
-          </div>
-          <button class="icon-button" id="btn-close-logs" type="button" aria-label="Close live logs">×</button>
-        </header>
-        <div class="github-logs-toolbar">
-          <span id="github-logs-status" class="replay-meta" aria-live="polite">Loading run status…</span>
-          <a id="github-run-link" class="button button-secondary" href="#" target="_blank" rel="noopener noreferrer" hidden>Open on GitHub</a>
-        </div>
-        <h3 class="github-logs-section-title">Job steps</h3>
-        <ol id="github-steps-list" class="github-steps-list"></ol>
-        <h3 class="github-logs-section-title">Console output</h3>
-        <pre id="github-logs-output" class="github-logs-output" aria-live="polite">Loading logs…</pre>
       </div>
     </dialog>
 

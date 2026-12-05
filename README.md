@@ -87,3 +87,39 @@ run-replay, recent availability data, and saved screenshots.
 The login protects dashboard APIs and private screenshots, but a production
 deployment must still use HTTPS, keep credentials private, and restrict access
 to the service. Do not commit `.env` or expose the development server publicly.
+
+### Install the dashboard app and enable push alerts
+
+The dashboard is installable as a Progressive Web App (PWA). It requires HTTPS
+in production; `http://localhost` is also treated as secure for local testing.
+The app shell can show an offline page, but profile data and dashboard actions
+still require a live connection and a valid sign-in.
+
+For push alerts, install the new backend dependency and generate a VAPID key
+pair from `backend/`:
+
+```powershell
+pip install -r requirements.txt
+python generate_vapid_keys.py
+```
+
+Copy the printed `PUSH_VAPID_PUBLIC_KEY` and `PUSH_VAPID_PRIVATE_KEY` values to
+the Render web service's Environment settings, and set
+`PUSH_VAPID_SUBJECT` to a contact address such as `mailto:you@example.com`.
+Keep the private key secret; do not commit it. Use the same key pair for the
+life of the subscriptions. Redeploy Render after setting these values. For
+local testing, put the values in `backend/.env` instead. Push alerts are
+disabled until all three settings are present.
+
+Open the deployed HTTPS dashboard, sign in, and select **Enable push alerts**
+in the notification menu on each device/browser you want to notify. Accept the
+browser's permission prompt. This device-specific subscription is stored by the
+backend and can be removed with **Disable push alerts**. The app sends push
+alerts for slot-detected, booked, and error events, subject to the dashboard's
+alert rules and quiet hours. Other alert options remain separate.
+
+To install on Android or desktop, use the dashboard's **How to install** button
+or the browser menu's **Install app** / **Add to Home screen** action. On
+iPhone/iPad, open the site in Safari, tap **Share**, then **Add to Home Screen**;
+after opening the installed app, enable push alerts from its notification menu.
+Push is supported on iOS/iPadOS 16.4+ for a Home Screen-installed web app.

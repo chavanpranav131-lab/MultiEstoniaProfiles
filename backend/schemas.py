@@ -99,7 +99,6 @@ class StatusUpdateRequest(BaseModel):
     id: str
     status: Literal["BOOKED", "ERROR", "RUNNING", "STOPPED"]
     active_run_id: Optional[str] = None
-    live_logs: Optional[str] = Field(default=None, max_length=8000)
     error_message: Optional[str] = None
     event_type: Optional[
         Literal[
@@ -149,6 +148,30 @@ class AlertPreferenceUpdate(BaseModel):
         if (self.quiet_start is None) != (self.quiet_end is None):
             raise ValueError("Both quiet-hours times must be provided together")
         return self
+
+
+class PushSubscriptionKeys(BaseModel):
+    p256dh: str = Field(..., min_length=1, max_length=255)
+    auth: str = Field(..., min_length=1, max_length=255)
+
+
+class PushSubscriptionCreate(BaseModel):
+    endpoint: str = Field(..., min_length=1, max_length=2048, pattern=r"^https://")
+    expirationTime: Optional[float] = None
+    keys: PushSubscriptionKeys
+
+
+class PushSubscriptionDelete(BaseModel):
+    endpoint: str = Field(..., min_length=1, max_length=2048, pattern=r"^https://")
+
+
+class PushSubscriptionStored(BaseModel):
+    id: int
+    endpoint: str
+    p256dh: str
+    auth: str
+
+    model_config = {"from_attributes": True}
 
 
 class ProfileRunEventResponse(BaseModel):

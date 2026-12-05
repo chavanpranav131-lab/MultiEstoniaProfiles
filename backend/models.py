@@ -20,7 +20,6 @@ class Profile(Base):
 
     status = Column(String(20), nullable=False, default="STOPPED")  # STOPPED | RUNNING | BOOKED | ERROR
     active_run_id = Column(String(100), nullable=True)
-    live_logs = Column(String(8000), nullable=False, default="")
 
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     screenshots = relationship(
@@ -146,3 +145,13 @@ class AlertPreference(Base):
     quiet_start = Column(String(5), nullable=True)
     quiet_end = Column(String(5), nullable=True)
     timezone = Column(String(100), nullable=False, default="local")
+
+
+class PushSubscription(Base):
+    __tablename__ = "push_subscriptions"
+
+    id = Column(Integer, primary_key=True)
+    endpoint = Column(String(2048), nullable=False, unique=True, index=True)
+    p256dh = Column(String(255), nullable=False)
+    auth = Column(String(255), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())

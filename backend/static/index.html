@@ -4,9 +4,14 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#f5f7fb">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
     <title>Profile Dashboard</title>
+    <link rel="manifest" href="/manifest.webmanifest">
+    <link rel="apple-touch-icon" href="/icons/icon-192.png">
     <link rel="stylesheet" href="/dashboard.css">
     <script src="/auth.js" defer></script>
+    <script src="/pwa.js" defer></script>
     <script src="/notifications.js" defer></script>
     <script src="/dashboard.js" defer></script>
   </head>
@@ -41,8 +46,11 @@
             <div class="notification-items"></div>
             <div class="notification-preferences">
               <button class="text-button enable-desktop-alerts" type="button">Enable desktop alerts</button>
+              <button class="text-button enable-push-alerts" type="button">Enable push alerts</button>
+              <button class="text-button install-pwa" type="button">How to install</button>
               <button class="text-button toggle-alert-sound" type="button">Turn sound on</button>
             </div>
+            <p class="pwa-help" role="status" hidden></p>
             <fieldset class="alert-rules">
               <legend>Alert me for</legend>
               <label><input type="checkbox" data-alert-rule="slot_detected" checked> Slots detected</label>

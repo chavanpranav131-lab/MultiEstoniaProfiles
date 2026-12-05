@@ -15,6 +15,7 @@
   const cursorKey = "profileDashboardNotificationCursor";
   const unreadKey = "profileDashboardUnreadNotifications";
   const soundKey = "profileDashboardAlertSound";
+  const pushEnabledKey = "profileDashboardPushEnabled";
   function getStorage(key) {
     try {
       return localStorage.getItem(key);
@@ -38,6 +39,10 @@
   let unread = readStored(unreadKey, []);
   let recent = [...unread];
   let soundEnabled = getStorage(soundKey) === "true";
+  let pushEnabled = getStorage(pushEnabledKey) === "true";
+  let pushConfigured = false;
+  let pushSupported = false;
+  let pushStateLoaded = false;
   let audioContext;
 
   function readStored(key, fallback) {
@@ -143,6 +148,121 @@
         : "Enable desktop alerts";
       button.disabled = permission !== "default";
     });
+    document.querySelectorAll(".enable-push-alerts").forEach((button) => {
+      button.textContent = pushEnabled
+        ? "Disable push alerts"
+        : !pushSupported
+          ? "Push not supported"
+          : pushConfigured
+            ? "Enable push alerts"
+            : "Push setup required";
+      button.disabled = !pushConfigured || !pushSupported;
+      button.title = !pushSupported
+        ? "This browser does not support service-worker push notifications."
+        : !pushConfigured
+          ? "Push alerts require VAPID keys in the backend environment."
+          : "";
+    });
+  }
+
+  function base64UrlToBytes(value) {
+    const padded = value + "=".repeat((4 - value.length % 4) % 4);
+    const decoded = atob(padded.replace(/-/g, "+").replace(/_/g, "/"));
+    return Uint8Array.from(decoded, (character) => character.charCodeAt(0));
+  }
+
+  async function loadPushState() {
+    try {
+      const [configResponse, registration] = await Promise.all([
+        fetch("/api/push/config"),
+        window.pwaReady,
+      ]);
+      if (!configResponse.ok) {
+        throw new Error(`Could not load push configuration (${configResponse.status})`);
+      }
+      const config = await configResponse.json();
+      pushSupported = Boolean(registration?.pushManager);
+      pushConfigured = Boolean(config.enabled && config.public_key);
+      if (registration?.pushManager) {
+        const subscription = await registration.pushManager.getSubscription();
+        pushEnabled = Boolean(subscription);
+        setStorage(pushEnabledKey, String(pushEnabled));
+      } else {
+        pushEnabled = false;
+        setStorage(pushEnabledKey, "false");
+      }
+    } catch (error) {
+      pushConfigured = false;
+      console.error("Could not initialize push notifications:", error);
+    } finally {
+      pushStateLoaded = true;
+      renderMenus();
+    }
+  }
+
+  async function togglePushAlerts() {
+    const buttons = [...document.querySelectorAll(".enable-push-alerts")];
+    buttons.forEach((button) => { button.disabled = true; });
+    try {
+      const registration = await window.pwaReady;
+      if (!registration?.pushManager) {
+        throw new Error("Push notifications are not supported by this browser.");
+      }
+
+      const configResponse = await fetch("/api/push/config");
+      if (!configResponse.ok) {
+        throw new Error(`Could not load push configuration (${configResponse.status})`);
+      }
+      const config = await configResponse.json();
+      if (!config.enabled || !config.public_key) {
+        throw new Error("Push notifications need VAPID keys configured on the server.");
+      }
+      pushConfigured = true;
+      let subscription = await registration.pushManager.getSubscription();
+
+      if (subscription) {
+        const response = await fetch("/api/push/subscriptions", {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ endpoint: subscription.endpoint }),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.detail || "Could not disable push alerts.");
+        await subscription.unsubscribe();
+        pushEnabled = false;
+        setStorage(pushEnabledKey, "false");
+        showToast("Push alerts disabled on this device.");
+      } else {
+        if (!("Notification" in window)) {
+          throw new Error("This browser does not support notifications.");
+        }
+        const permission = await Notification.requestPermission();
+        if (permission !== "granted") {
+          throw new Error("Notification permission was not granted.");
+        }
+        subscription = await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: base64UrlToBytes(config.public_key),
+        });
+        const response = await fetch("/api/push/subscriptions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(subscription.toJSON()),
+        });
+        const result = await response.json();
+        if (!response.ok) {
+          await subscription.unsubscribe();
+          throw new Error(result.detail || "Could not save this device for push alerts.");
+        }
+        pushEnabled = true;
+        setStorage(pushEnabledKey, "true");
+        showToast("Push alerts enabled on this device.");
+      }
+    } catch (error) {
+      showToast(error.message, "error");
+    } finally {
+      renderMenus();
+    }
   }
 
   function alertFor(event) {
@@ -150,19 +270,24 @@
     const message = `${event.event_type.replaceAll("_", " ")} · ${profileName}: ${event.message}`;
     showToast(message, event.event_type === "ERROR" ? "error" : "success");
     playAlertSound();
-    if ("Notification" in window && Notification.permission === "granted") {
-      try {
-        const notification = new Notification(`${event.event_type.replaceAll("_", " ")} · ${profileName}`, {
-          body: event.message,
-          tag: `profile-event-${event.id}`,
-        });
+    if (!pushEnabled && "Notification" in window && Notification.permission === "granted") {
+      const title = `${event.event_type.replaceAll("_", " ")} · ${profileName}`;
+      const url = `/profile/${encodeURIComponent(event.profile_id)}`;
+      window.pwaReady.then((registration) => {
+        if (registration) {
+          return registration.showNotification(title, {
+            body: event.message,
+            tag: `profile-event-${event.id}`,
+            data: { url },
+          });
+        }
+        const notification = new Notification(title, { body: event.message });
         notification.onclick = () => {
           window.focus();
-          window.location.href = `/profile/${encodeURIComponent(event.profile_id)}`;
+          window.location.href = url;
         };
-      } catch (error) {
-        console.error("Could not display desktop notification:", error);
-      }
+        return undefined;
+      }).catch((error) => console.error("Could not display desktop notification:", error));
     }
   }
 
@@ -220,6 +345,7 @@
 
   async function poll() {
     try {
+      if (!pushStateLoaded) await loadPushState();
       if (!recentInitialized) {
         const recentResponse = await fetch("/api/notifications/recent?limit=30");
         if (!recentResponse.ok) {
@@ -288,6 +414,10 @@
         : "Desktop notification permission was not granted.",
       permission === "granted" ? "success" : "error");
     });
+  });
+
+  document.querySelectorAll(".enable-push-alerts").forEach((button) => {
+    button.addEventListener("click", togglePushAlerts);
   });
 
   document.querySelectorAll(".toggle-alert-sound").forEach((button) => {
@@ -362,6 +492,7 @@
 
   renderMenus();
   loadAlertPreferences();
+  loadPushState();
   poll();
   setInterval(poll, 10000);
 })();
