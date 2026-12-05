@@ -1,5 +1,5 @@
 """
-Estonian MFA booking monitor - v10.0 (Maximum Speed All-Active Page 3 Sprint: Pre-Armed 2Captcha, JS Page 2 Fill, 0.55s AJAX Calendar Loop, Post-Click Screenshots)
+Estonian MFA booking monitor - v10.1 (150ms Page 3 Loop, Single-Sweep JS Calendar, Safeguarded Time Check, Pre-Armed 2Captcha, Page 3 Screenshots Preserved)
 """
 import os, re, sys, threading, time, requests
 from collections import deque
@@ -24,8 +24,11 @@ PROFILE_ID = os.environ["PROFILE_ID"]
 ACTIVE_RUN_ID = os.environ.get("GITHUB_RUN_ID")
 API = f"https://api.telegram.org/bot{TOKEN}"
 
-# Use RAM-backed /dev/shm on Linux runners for zero-latency CAPTCHA file I/O
+# Keep workflow flags in 'debug' so GitHub Actions detects booked.flag / stopped.flag reliably;
+# use RAM-backed /dev/shm for zero-latency temporary CAPTCHA image I/O.
+FLAG_DIR = "debug"
 OUT = "/dev/shm/estonia_debug" if os.path.isdir("/dev/shm") else "debug"
+os.makedirs(FLAG_DIR, exist_ok=True)
 os.makedirs(OUT, exist_ok=True)
 
 solver = TwoCaptcha(TWOCAPTCHA_API_KEY, pollingInterval=1)
@@ -448,7 +451,10 @@ def fill_page3_note(page):
 
 
 def pick_first_slot(page, max_forward_months=2):
-    """Scans the active 2-month calendar window at maximum speed and checks the first open time slot."""
+    """
+    Single-sweep JS calendar scan (with visibility guard to prevent clicking hidden template dates)
+    followed by verified time-slot checkbox selection.
+    """
     day_selectors = [
         ".flatpickr-day:not(.flatpickr-disabled):not(.prevMonthDay):not(.nextMonthDay)",
         "td[data-handler='selectDay']:not(.ui-state-disabled)",
@@ -466,15 +472,27 @@ def pick_first_slot(page, max_forward_months=2):
 
     found_day = False
     for month_offset in range(max_forward_months + 1):
-        for s in day_selectors:
-            days = page.locator(s)
-            if days.count() > 0:
-                print(f"Found selectable date at month offset +{month_offset}")
-                days.first.click()
-                broadcast_dates_open()
-                found_day = True
-                break
-        if found_day:
+        # Single DOM sweep checking all 5 date selectors at once and filtering for visible elements only
+        clicked_in_sweep = page.evaluate(
+            """(selectors) => {
+                for (const sel of selectors) {
+                    const candidates = document.querySelectorAll(sel);
+                    for (const el of candidates) {
+                        const rect = el.getBoundingClientRect();
+                        if (el.offsetParent !== null && rect.width > 0 && rect.height > 0) {
+                            el.click();
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }""",
+            day_selectors,
+        )
+        if clicked_in_sweep:
+            print(f"Found selectable date at month offset +{month_offset}")
+            broadcast_dates_open()
+            found_day = True
             break
 
         if month_offset < max_forward_months:
@@ -494,6 +512,7 @@ def pick_first_slot(page, max_forward_months=2):
             f"No selectable calendar dates were available across the current + next {max_forward_months} months."
         )
 
+    # Wait for time-slot checkbox to attach & enable, click normally (no force=True), and verify checked state
     times = page.locator("input[type=checkbox]:not([disabled]):not(:checked)")
     try:
         times.first.wait_for(state="visible", timeout=2000)
@@ -501,12 +520,15 @@ def pick_first_slot(page, max_forward_months=2):
         pass
     if times.count() == 0:
         raise NoDatesAvailable("Date selected, but no free time slots were available.")
-    times.first.check()
+    first_time = times.first
+    first_time.check()
+    if not first_time.is_checked():
+        first_time.click()
 
 
 def wait_for_dates_on_page3(page, deadline=None):
     """
-    All-active ~0.55s AJAX calendar poll with generation-guarded background 2Captcha pre-solving.
+    All-active 150ms AJAX calendar poll with generation-guarded background 2Captcha pre-solving.
     Every profile stays armed on Page 3 so when a slot drops, submission fires in ~120ms.
     """
     last_page3_notice = 0.0
@@ -558,7 +580,13 @@ def wait_for_dates_on_page3(page, deadline=None):
             pick_first_slot(page, max_forward_months=2)
             with pre_lock:
                 if pre_solved["code"]:
-                    return {"code": pre_solved["code"], "id": pre_solved["id"]}
+                    armed = {"code": pre_solved["code"], "id": pre_solved["id"]}
+                    # Clear consumed pre-solve so it cannot be reused on a later re-entry
+                    pre_solved["gen"] += 1
+                    pre_solved["code"] = None
+                    pre_solved["id"] = None
+                    pre_solved["src"] = None
+                    return armed
             return None
         except NoDatesAvailable as no_dates:
             if deadline is not None and time.time() >= deadline:
@@ -603,7 +631,7 @@ def wait_for_dates_on_page3(page, deadline=None):
                     if prev_btn.count() > 0 and prev_btn.first.is_visible():
                         prev_btn.first.click()
                         page.wait_for_timeout(60)
-                page.wait_for_timeout(400)
+                page.wait_for_timeout(150)
 
 
 def autofill_flow(page, service_label, deadline=None):
@@ -611,10 +639,10 @@ def autofill_flow(page, service_label, deadline=None):
     page.locator("#broneering_toiming").select_option(label=service_label)
     page.wait_for_timeout(80)
 
-    # Bind session cookie with fast image-change verification instead of fixed 800ms + 600ms sleeps
+    # Bind session cookie with fast image-change verification
     refresh_captcha_fast(page)
 
-    # Page 1 -> 2Captcha -> Next -> Verify Page 2 advance (up to 3 tries)
+    # Page 1 -> 2Captcha -> Next -> Verify Page 2 advance (up to 3 tries, zero Page 1 screenshots)
     success = False
     for attempt in range(1, 4):
         ensure_profile_running()
@@ -648,11 +676,6 @@ def autofill_flow(page, service_label, deadline=None):
                 solver.report(captcha_id, False)
             except Exception:
                 pass
-            send_photo(
-                page.screenshot(full_page=False),
-                f"Page 1 CAPTCHA rejected / page did not advance (attempt {attempt}/3). Retrying.",
-                stage="page1_retry",
-            )
             try:
                 if page.locator("#broneering_toiming").count() > 0:
                     page.locator("#broneering_toiming").select_option(label=service_label)
@@ -668,17 +691,11 @@ def autofill_flow(page, service_label, deadline=None):
         )
         return False
 
-    # Page 2 -> Instant ~15ms JS population -> Immediate Next
-    try:
-        fill_page2_instant(page, PROFILE)
-        click_next(page, "next page", wait_ms=500)
-    except (MonitoringStopped, requests.RequestException):
-        raise
-    except Exception as e:
-        send_photo(page.screenshot(full_page=False), f"Page 2 Error: {e}", stage="error")
-        raise e
+    # Page 2 -> Instant ~15ms JS population -> Immediate Next (zero Page 2 screenshots)
+    fill_page2_instant(page, PROFILE)
+    click_next(page, "next page", wait_ms=500)
 
-    # Page 3: All profiles sit pre-armed here -> Instant sub-second submit when slot opens
+    # Page 3: All profiles sit pre-armed here -> Instant sub-second submit (Page 3 screenshots preserved)
     presolved_captcha = wait_for_dates_on_page3(page, deadline)
     fill_page3_note(page)
 
@@ -699,7 +716,7 @@ def autofill_flow(page, service_label, deadline=None):
             if not captcha_id:
                 continue
 
-        # Fire click FIRST with zero screenshot blocking before the HTTP POST
+        # Fire click FIRST with zero screenshot blocking before the HTTP POST, then capture Page 3 screenshot
         book_btn = page.get_by_role("button", name=re.compile("book the appointment", re.I)).first
         book_btn.click(no_wait_after=True)
         send_photo(
@@ -737,7 +754,10 @@ def autofill_flow(page, service_label, deadline=None):
             remaining_times = page.locator("input[type=checkbox]:not([disabled]):not(:checked)")
             if remaining_times.count() > 0:
                 print("Selected time slot was taken; grabbing next available time slot immediately...")
-                remaining_times.first.check()
+                first_rem = remaining_times.first
+                first_rem.check()
+                if not first_rem.is_checked():
+                    first_rem.click()
                 continue
             send_photo(
                 page.screenshot(full_page=False),
@@ -799,19 +819,19 @@ def main():
     try:
         profile_running = load_backend_profile()
     except requests.RequestException:
-        with open(f"{OUT}/stopped.flag", "w", encoding="utf-8") as flag:
+        with open(f"{FLAG_DIR}/stopped.flag", "w", encoding="utf-8") as flag:
             flag.write("backend unavailable")
         raise
     if not profile_running:
         print(f"Profile {PROFILE_ID} is not RUNNING; stopping runner.")
-        with open(f"{OUT}/stopped.flag", "w", encoding="utf-8") as flag:
+        with open(f"{FLAG_DIR}/stopped.flag", "w", encoding="utf-8") as flag:
             flag.write("profile stopped")
         return
     LAST_PROFILE_CHECK = time.monotonic()
     try:
         update_backend_status("RUNNING")
     except MonitoringStopped:
-        with open(f"{OUT}/stopped.flag", "w", encoding="utf-8") as flag:
+        with open(f"{FLAG_DIR}/stopped.flag", "w", encoding="utf-8") as flag:
             flag.write("profile stopped")
         return
 
@@ -897,7 +917,7 @@ def main():
                                         deadline=start + max(LOOP_SECONDS, 0),
                                     ):
                                         booked = True
-                                        with open(f"{OUT}/booked.flag", "w", encoding="utf-8") as flag:
+                                        with open(f"{FLAG_DIR}/booked.flag", "w", encoding="utf-8") as flag:
                                             flag.write("1")
                                         update_backend_status("BOOKED")
                                     else:
@@ -941,12 +961,12 @@ def main():
                         last_key = None
             except MonitoringStopped as e:
                 print(e)
-                with open(f"{OUT}/stopped.flag", "w", encoding="utf-8") as flag:
+                with open(f"{FLAG_DIR}/stopped.flag", "w", encoding="utf-8") as flag:
                     flag.write("profile stopped")
                 break
             except requests.RequestException as e:
                 print(f"Backend API request failed: {e}")
-                with open(f"{OUT}/stopped.flag", "w", encoding="utf-8") as flag:
+                with open(f"{FLAG_DIR}/stopped.flag", "w", encoding="utf-8") as flag:
                     flag.write("backend unavailable")
                 sys.exit(1)
             except Exception as e:
