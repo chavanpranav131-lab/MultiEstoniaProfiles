@@ -1,10 +1,16 @@
 """
-Estonian MFA booking monitor - v10.2 (150ms Page 3 Loop, Single-Sweep JS Calendar, Live Dashboard Telemetry, Pre-Armed 2Captcha, Page 3 Screenshots Preserved)
+Estonian MFA booking monitor - v10.3 (Hybrid Local ONNX + 2Captcha Fallback, 150ms Page 3 Loop, Single-Sweep JS Calendar, Live Dashboard Telemetry, Page 3 Screenshots Preserved)
 """
 import os, re, sys, threading, time, requests
 from collections import deque
 from twocaptcha import TwoCaptcha
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_playwright
+
+try:
+    from local_captcha import LocalCaptchaSolver
+except Exception as _imp_exc:
+    LocalCaptchaSolver = None
+    print(f"[CAPTCHA] local_captcha import skipped ({_imp_exc}); using 2Captcha only.")
 
 TOKEN = os.environ["TG_TOKEN"]
 CHAT_IDS = [c.strip() for c in os.environ["TG_CHAT_ID"].split(",") if c.strip()]
@@ -17,6 +23,7 @@ NOTE_TEXT = os.environ.get("NOTE_TEXT", "Long-stay visa (D-visa) application")
 LOOP_SECONDS = int(os.environ.get("LOOP_SECONDS", "19800"))
 INTERVAL = float(os.environ.get("INTERVAL_SECONDS", "1"))
 REALERT = int(os.environ.get("REALERT_SECONDS", "900"))
+LOCAL_CONF_THRESHOLD = float(os.environ.get("LOCAL_CONF_THRESHOLD", "0.75"))
 URL = "https://broneering.mfa.ee/en/"
 BACKEND_URL = os.environ["BACKEND_URL"].rstrip("/")
 API_SECRET = os.environ["API_SECRET"]
@@ -32,6 +39,19 @@ os.makedirs(FLAG_DIR, exist_ok=True)
 os.makedirs(OUT, exist_ok=True)
 
 solver = TwoCaptcha(TWOCAPTCHA_API_KEY, pollingInterval=1)
+
+local_solver = None
+if LocalCaptchaSolver is not None:
+    try:
+        _base_dir = os.path.dirname(os.path.abspath(__file__))
+        local_solver = LocalCaptchaSolver(
+            model_path=os.path.join(_base_dir, "models", "captcha_model.onnx"),
+            charset_path=os.path.join(_base_dir, "models", "charset.json"),
+        )
+        print(f"[CAPTCHA] Local ONNX solver loaded (conf threshold={LOCAL_CONF_THRESHOLD:.2f}).")
+    except Exception as _onnx_exc:
+        local_solver = None
+        print(f"[CAPTCHA] Local ONNX solver unavailable ({_onnx_exc}); using 2Captcha only.")
 
 PROFILE = {}
 LAST_PROFILE_CHECK = 0.0
@@ -418,17 +438,40 @@ def solve_captcha_bytes_with_2captcha(png_bytes: bytes, stage: str):
             pass
 
 
-def solve_captcha_with_2captcha(page, stage, settle_ms=100):
+def solve_captcha_bytes_hybrid(png_bytes: bytes, stage: str, attempt: int = 1):
+    """
+    Hybrid solver: tries local ONNX model first on attempts 1 & 2 (~10ms, $0),
+    then automatically falls back to 2Captcha on low confidence, wrong length, error, or attempt >= 3.
+    Returns: (code, captcha_id_or_none, source)
+    """
+    if local_solver is not None and attempt <= 2:
+        try:
+            pred, conf, ms = local_solver.solve(png_bytes)
+            if len(pred) == 6 and conf >= LOCAL_CONF_THRESHOLD:
+                print(f"[{stage}] LOCAL solved '{pred}' (conf={conf:.2f}, {ms:.1f}ms)")
+                return pred, None, "LOCAL"
+            print(
+                f"[{stage}] LOCAL low confidence '{pred}' (conf={conf:.2f}, {ms:.1f}ms) "
+                "-> falling back to 2Captcha"
+            )
+        except Exception as exc:
+            print(f"[{stage}] LOCAL solver error ({exc}) -> falling back to 2Captcha")
+
+    code, cid = solve_captcha_bytes_with_2captcha(png_bytes, stage)
+    return code, cid, "2CAPTCHA"
+
+
+def solve_captcha_hybrid(page, stage, attempt=1, settle_ms=100):
     try:
         if settle_ms > 0:
             page.wait_for_timeout(settle_ms)
         img_el = captcha_image(page)
         png_bytes = img_el.screenshot()
-        captcha_text, captcha_id = solve_captcha_bytes_with_2captcha(png_bytes, stage)
+        captcha_text, captcha_id, source = solve_captcha_bytes_hybrid(png_bytes, stage, attempt=attempt)
 
         if len(captcha_text) >= 3:
             captcha_input(page).fill(captcha_text)
-            return captcha_id
+            return captcha_text, captcha_id, source
         else:
             if captcha_id:
                 try:
@@ -437,8 +480,8 @@ def solve_captcha_with_2captcha(page, stage, settle_ms=100):
                     pass
             refresh_captcha_fast(page)
     except Exception as e:
-        print(f"2Captcha error on {stage}: {e}")
-    return None
+        print(f"CAPTCHA solver error on {stage}: {e}")
+    return None, None, "NONE"
 
 
 def click_next(page, name_pat="next page|book the appointment", wait_ms=600):
@@ -544,12 +587,12 @@ def pick_first_slot(page, max_forward_months=2):
 
 def wait_for_dates_on_page3(page, deadline=None):
     """
-    All-active 150ms AJAX calendar poll with generation-guarded background 2Captcha pre-solving.
+    All-active 150ms AJAX calendar poll with generation-guarded background hybrid CAPTCHA pre-solving.
     Every profile stays armed on Page 3 so when a slot drops, submission fires in ~120ms.
     """
     set_telemetry(stage="PAGE_3_POLLING", captcha_armed=False)
     last_page3_notice = 0.0
-    pre_solved = {"code": None, "id": None, "src": None, "solving": False, "gen": 0}
+    pre_solved = {"code": None, "id": None, "source": None, "src": None, "solving": False, "gen": 0}
     pre_lock = threading.Lock()
 
     def start_presolve():
@@ -565,11 +608,12 @@ def wait_for_dates_on_page3(page, deadline=None):
 
             def _worker():
                 try:
-                    code, cid = solve_captcha_bytes_with_2captcha(png_bytes, "page3_presolve")
+                    code, cid, source = solve_captcha_bytes_hybrid(png_bytes, "page3_presolve", attempt=1)
                     with pre_lock:
                         if pre_solved["gen"] == my_gen and len(code) >= 3:
                             pre_solved["code"] = code
                             pre_solved["id"] = cid
+                            pre_solved["source"] = source
                             pre_solved["src"] = src
                             set_telemetry(captcha_armed=True)
                 except Exception as exc:
@@ -600,11 +644,16 @@ def wait_for_dates_on_page3(page, deadline=None):
             pick_first_slot(page, max_forward_months=2)
             with pre_lock:
                 if pre_solved["code"]:
-                    armed = {"code": pre_solved["code"], "id": pre_solved["id"]}
+                    armed = {
+                        "code": pre_solved["code"],
+                        "id": pre_solved["id"],
+                        "source": pre_solved["source"] or "2CAPTCHA",
+                    }
                     # Clear consumed pre-solve so it cannot be reused on a later re-entry
                     pre_solved["gen"] += 1
                     pre_solved["code"] = None
                     pre_solved["id"] = None
+                    pre_solved["source"] = None
                     pre_solved["src"] = None
                     set_telemetry(stage="PAGE_3_SUBMITTING", captcha_armed=False)
                     return armed
@@ -624,12 +673,12 @@ def wait_for_dates_on_page3(page, deadline=None):
                     "RUNNING",
                     event_type="NO_DATES_YET",
                     message=(
-                        f"{no_dates} Polling Page 3 at max speed with pre-solved 2Captcha armed."
+                        f"{no_dates} Polling Page 3 at max speed with pre-solved CAPTCHA armed."
                     ),
                 )
                 notify(
                     f"Estonia {CITY}: {no_dates} "
-                    "Polling Page 3 at max speed with pre-solved 2Captcha armed."
+                    "Polling Page 3 at max speed with pre-solved CAPTCHA armed."
                 )
                 last_page3_notice = time.time()
 
@@ -640,6 +689,7 @@ def wait_for_dates_on_page3(page, deadline=None):
                     pre_solved["gen"] += 1
                     pre_solved["code"] = None
                     pre_solved["id"] = None
+                    pre_solved["source"] = None
                     pre_solved["src"] = None
                 set_telemetry(captcha_armed=False)
                 try:
@@ -669,17 +719,18 @@ def autofill_flow(page, service_label, deadline=None):
     # Bind session cookie with fast image-change verification
     refresh_captcha_fast(page)
 
-    # Page 1 -> 2Captcha -> Next -> Verify Page 2 advance (up to 3 tries, zero Page 1 screenshots)
+    # Page 1 -> Hybrid CAPTCHA -> Next -> Verify Page 2 advance (up to 3 tries)
     success = False
     for attempt in range(1, 4):
         ensure_profile_running()
         print(f"Page 1 CAPTCHA attempt {attempt}/3")
-        captcha_id = solve_captcha_with_2captcha(
+        captcha_text, captcha_id, source = solve_captcha_hybrid(
             page,
             f"page1_attempt_{attempt}",
+            attempt=attempt,
             settle_ms=100,
         )
-        if not captcha_id:
+        if not captcha_text:
             update_backend_status(
                 "RUNNING",
                 event_type="CAPTCHA_RETRY",
@@ -691,18 +742,20 @@ def autofill_flow(page, service_label, deadline=None):
 
         is_page2 = page.locator("input[type='text'], input[type='email'], input[type='tel'], input:not([type])").count() >= 3
         if is_page2:
-            try:
-                solver.report(captcha_id, True)
-            except Exception:
-                pass
+            if captcha_id:
+                try:
+                    solver.report(captcha_id, True)
+                except Exception:
+                    pass
             success = True
             break
         else:
-            print(f"Page 1 CAPTCHA rejected or didn't advance (attempt {attempt}).")
-            try:
-                solver.report(captcha_id, False)
-            except Exception:
-                pass
+            print(f"Page 1 CAPTCHA ({source}) rejected or didn't advance (attempt {attempt}).")
+            if captcha_id:
+                try:
+                    solver.report(captcha_id, False)
+                except Exception:
+                    pass
             try:
                 if page.locator("#broneering_toiming").count() > 0:
                     page.locator("#broneering_toiming").select_option(label=service_label)
@@ -718,7 +771,7 @@ def autofill_flow(page, service_label, deadline=None):
         )
         return False
 
-    # Page 2 -> Instant ~15ms JS population -> Immediate Next (zero Page 2 screenshots)
+    # Page 2 -> Instant ~15ms JS population -> Immediate Next
     set_telemetry(stage="PAGE_2_FILL", captcha_armed=False)
     fill_page2_instant(page, PROFILE)
     click_next(page, "next page", wait_ms=500)
@@ -728,20 +781,23 @@ def autofill_flow(page, service_label, deadline=None):
     fill_page3_note(page)
 
     success_final = False
+    final_source = "LOCAL"
     for attempt in range(1, 4):
         print(f"Final CAPTCHA attempt {attempt}/3")
         if attempt == 1 and presolved_captcha and presolved_captcha.get("code"):
             captcha_text = presolved_captcha["code"]
             captcha_id = presolved_captcha["id"]
-            print(f"[final_attempt_1] Using pre-solved 2Captcha '{captcha_text}' -> 0ms solver wait!")
+            source = presolved_captcha.get("source", "LOCAL")
+            print(f"[final_attempt_1] Using pre-solved {source} CAPTCHA '{captcha_text}' -> 0ms solver wait!")
             captcha_input(page).fill(captcha_text)
         else:
-            captcha_id = solve_captcha_with_2captcha(
+            captcha_text, captcha_id, source = solve_captcha_hybrid(
                 page,
                 f"final_attempt_{attempt}",
+                attempt=attempt,
                 settle_ms=80,
             )
-            if not captcha_id:
+            if not captcha_text:
                 continue
 
         # Fire click FIRST with zero screenshot blocking before the HTTP POST, then capture Page 3 screenshot
@@ -749,7 +805,7 @@ def autofill_flow(page, service_label, deadline=None):
         book_btn.click(no_wait_after=True)
         send_photo(
             page.screenshot(full_page=False),
-            f"Page 3 submitted: date, note & CAPTCHA filled (attempt {attempt}/3)",
+            f"Page 3 submitted: date, note & {source} CAPTCHA filled (attempt {attempt}/3)",
             stage="before_submit",
         )
         page.wait_for_load_state("domcontentloaded")
@@ -772,6 +828,7 @@ def autofill_flow(page, service_label, deadline=None):
                     solver.report(captcha_id, True)
                 except Exception:
                     pass
+            final_source = source
             success_final = True
             break
         elif page1_visible:
@@ -809,7 +866,7 @@ def autofill_flow(page, service_label, deadline=None):
                     pass
             send_photo(
                 page.screenshot(full_page=False),
-                f"Final CAPTCHA rejected / submission failed (attempt {attempt}/3). Retrying.",
+                f"Final CAPTCHA ({source}) rejected / submission failed (attempt {attempt}/3). Retrying.",
                 stage="final_retry",
             )
 
@@ -830,7 +887,7 @@ def autofill_flow(page, service_label, deadline=None):
         blocking=True,
     )
     body = page.inner_text("body")[:600].replace("\n", " ")
-    notify(f"Booking submitted automatically via 2Captcha! Page says: {body}")
+    notify(f"Booking submitted automatically via {final_source}! Page says: {body}")
     return True
 
 
@@ -957,7 +1014,7 @@ def main():
                                             flag.write("1")
                                         update_backend_status("BOOKED")
                                     else:
-                                        notify("Auto-fill stopped (2Captcha failed). Continuing to monitor...")
+                                        notify("Auto-fill stopped (CAPTCHA failed). Continuing to monitor...")
                                 except SessionExpired as se:
                                     print(f"[{stamp}] {se}")
                                     update_backend_status(

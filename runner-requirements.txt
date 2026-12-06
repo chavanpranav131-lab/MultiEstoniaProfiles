@@ -1,3 +1,6 @@
 playwright
 requests
 2captcha-python>=1.2.1
+onnxruntime
+numpy
+Pillow
