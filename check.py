@@ -1,5 +1,5 @@
 """
-Estonian MFA booking monitor - v10.3 (Hybrid Local ONNX + 2Captcha Fallback, 150ms Page 3 Loop, Single-Sweep JS Calendar, Live Dashboard Telemetry, Page 3 Screenshots Preserved)
+Estonian MFA booking monitor - v10.4 (Hybrid Local ONNX + 2Captcha Fallback, Page 1 Render Polish, 150ms Page 3 Loop, Single-Sweep JS Calendar, Live Dashboard Telemetry, Page 3 Screenshots Preserved)
 """
 import os, re, sys, threading, time, requests
 from collections import deque
@@ -466,6 +466,14 @@ def solve_captcha_hybrid(page, stage, attempt=1, settle_ms=100):
         if settle_ms > 0:
             page.wait_for_timeout(settle_ms)
         img_el = captcha_image(page)
+        try:
+            page.wait_for_function(
+                "img => img && img.complete && img.naturalWidth > 0",
+                arg=img_el.element_handle(),
+                timeout=2000,
+            )
+        except Exception:
+            pass
         png_bytes = img_el.screenshot()
         captcha_text, captcha_id, source = solve_captcha_bytes_hybrid(png_bytes, stage, attempt=attempt)
 
@@ -728,7 +736,7 @@ def autofill_flow(page, service_label, deadline=None):
             page,
             f"page1_attempt_{attempt}",
             attempt=attempt,
-            settle_ms=100,
+            settle_ms=350 if attempt == 1 else 100,
         )
         if not captcha_text:
             update_backend_status(
