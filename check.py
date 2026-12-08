@@ -1,5 +1,5 @@
 """
-Estonian MFA booking monitor - v10.4 (Hybrid Local ONNX + 2Captcha Fallback, Page 1 Render Polish, 150ms Page 3 Loop, Single-Sweep JS Calendar, Live Dashboard Telemetry, Page 3 Screenshots Preserved)
+Estonian MFA booking monitor - v10.5 (Backend 500 Resilience & Startup Retries, Hybrid Local ONNX + 2Captcha Fallback, Page 1 Render Polish, 150ms Page 3 Loop, Single-Sweep JS Calendar, Live Dashboard Telemetry, Page 3 Screenshots Preserved)
 """
 import os, re, sys, threading, time, requests
 from collections import deque
@@ -24,6 +24,7 @@ LOOP_SECONDS = int(os.environ.get("LOOP_SECONDS", "19800"))
 INTERVAL = float(os.environ.get("INTERVAL_SECONDS", "1"))
 REALERT = int(os.environ.get("REALERT_SECONDS", "900"))
 LOCAL_CONF_THRESHOLD = float(os.environ.get("LOCAL_CONF_THRESHOLD", "0.45"))
+MAX_BACKEND_FAILS = int(os.environ.get("MAX_BACKEND_FAILS", "5"))
 URL = "https://broneering.mfa.ee/en/"
 BACKEND_URL = os.environ["BACKEND_URL"].rstrip("/")
 API_SECRET = os.environ["API_SECRET"]
@@ -55,6 +56,7 @@ if LocalCaptchaSolver is not None:
 
 PROFILE = {}
 LAST_PROFILE_CHECK = 0.0
+BACKEND_FAIL_COUNT = 0
 LIVE_LOG_BUFFER = deque(maxlen=40)
 LIVE_LOG_LOCK = threading.Lock()
 STATUS_UPDATE_LOCK = threading.Lock()
@@ -174,12 +176,21 @@ def load_backend_profile():
 
 
 def ensure_profile_running():
-    global LAST_PROFILE_CHECK
+    global LAST_PROFILE_CHECK, BACKEND_FAIL_COUNT
     if time.monotonic() - LAST_PROFILE_CHECK < 60:
         return
-    if not load_backend_profile():
-        raise MonitoringStopped(f"Profile {PROFILE_ID} is no longer RUNNING.")
-    LAST_PROFILE_CHECK = time.monotonic()
+    try:
+        if not load_backend_profile():
+            raise MonitoringStopped(f"Profile {PROFILE_ID} is no longer RUNNING.")
+        BACKEND_FAIL_COUNT = 0
+        LAST_PROFILE_CHECK = time.monotonic()
+    except requests.RequestException as exc:
+        BACKEND_FAIL_COUNT += 1
+        print(f"Backend profile check failed ({BACKEND_FAIL_COUNT}/{MAX_BACKEND_FAILS}): {exc}")
+        if BACKEND_FAIL_COUNT >= MAX_BACKEND_FAILS:
+            raise
+        # Retry in 15s without interrupting Page 3 polling
+        LAST_PROFILE_CHECK = time.monotonic() - 45
 
 
 def broadcast_dates_open():
@@ -916,13 +927,27 @@ def load_page(page):
 
 
 def main():
-    global DATES_OPEN, LAST_PROFILE_CHECK, ROLE
-    try:
-        profile_running = load_backend_profile()
-    except requests.RequestException:
-        with open(f"{FLAG_DIR}/stopped.flag", "w", encoding="utf-8") as flag:
-            flag.write("backend unavailable")
-        raise
+    global DATES_OPEN, LAST_PROFILE_CHECK, ROLE, BACKEND_FAIL_COUNT
+
+    # Startup retry loop so Render free-tier cold starts (~50s) or brief DB hiccups don't kill the job
+    profile_running = False
+    for startup_attempt in range(1, MAX_BACKEND_FAILS + 1):
+        try:
+            profile_running = load_backend_profile()
+            BACKEND_FAIL_COUNT = 0
+            break
+        except requests.RequestException as exc:
+            print(f"Startup backend check failed ({startup_attempt}/{MAX_BACKEND_FAILS}): {exc}")
+            if startup_attempt >= MAX_BACKEND_FAILS:
+                notify(
+                    f"Estonia {CITY} (Profile {PROFILE_ID}): "
+                    f"Runner stopped because backend was unreachable on startup: {exc}"
+                )
+                with open(f"{FLAG_DIR}/stopped.flag", "w", encoding="utf-8") as flag:
+                    flag.write("backend unavailable")
+                raise
+            time.sleep(12)
+
     if not profile_running:
         print(f"Profile {PROFILE_ID} is not RUNNING; stopping runner.")
         with open(f"{FLAG_DIR}/stopped.flag", "w", encoding="utf-8") as flag:
@@ -1067,7 +1092,11 @@ def main():
                     flag.write("profile stopped")
                 break
             except requests.RequestException as e:
-                print(f"Backend API request failed: {e}")
+                print(f"Backend API unavailable after {MAX_BACKEND_FAILS} consecutive attempts: {e}")
+                notify(
+                    f"Estonia {CITY} (Profile {PROFILE_ID}): "
+                    f"Stopped after {MAX_BACKEND_FAILS} consecutive backend errors: {e}"
+                )
                 with open(f"{FLAG_DIR}/stopped.flag", "w", encoding="utf-8") as flag:
                     flag.write("backend unavailable")
                 sys.exit(1)
