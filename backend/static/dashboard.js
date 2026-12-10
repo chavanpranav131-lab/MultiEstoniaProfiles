@@ -9,7 +9,6 @@ const noteCount = document.querySelector("#note-count");
 let profiles = [];
 let editingId = null;
 let confirmHandler;
-let availabilityRequestId = 0;
 let sseRefreshTimer = null;
 
 function parseDateValue(value) {
@@ -100,20 +99,6 @@ function closeConfirmation(accepted) {
 function formatStageLabel(stage) {
   if (!stage || stage === "IDLE") return "Idle";
   return stage.replaceAll("_", " ");
-}
-
-function formatDuration(seconds, ongoing = false) {
-  if (!seconds || seconds < 60) {
-    return ongoing ? "< 1 min (ongoing)" : "< 1 min";
-  }
-  const days = Math.floor(seconds / 86400);
-  const hours = Math.floor((seconds % 86400) / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  const parts = [];
-  if (days) parts.push(`${days}d`);
-  if (hours) parts.push(`${hours}h`);
-  if (minutes || !parts.length) parts.push(`${minutes}m`);
-  return ongoing ? `${parts.join(" ")} (ongoing)` : parts.join(" ");
 }
 
 function renderProfiles() {
@@ -220,32 +205,7 @@ function renderProfiles() {
     card.querySelector('[data-action="delete"]').addEventListener("click", () => deleteProfile(profile));
     profileList.append(card);
   }
-  syncAvailabilityFilterOptions();
   renderOperations();
-}
-
-function syncAvailabilityFilterOptions() {
-  const profileSelect = document.querySelector("#history-profile");
-  const citySelect = document.querySelector("#history-city");
-  const previousProfile = profileSelect.value;
-  const previousCity = citySelect.value;
-  const profileOptions = profiles.map((profile) => [
-    profile.id,
-    `${profile.first_name} ${profile.surname}`.trim() + ` · ${profile.id}`,
-  ]);
-  const cityOptions = [...new Set(profiles.map((profile) => profile.city))].sort();
-  profileSelect.replaceChildren(new Option("All applicants", ""));
-  for (const [value, label] of profileOptions) profileSelect.add(new Option(label, value));
-  citySelect.replaceChildren(new Option("All cities", ""));
-  for (const city of cityOptions) citySelect.add(new Option(city, city));
-  if (profileOptions.some(([value]) => value === previousProfile)) {
-    profileSelect.value = previousProfile;
-  }
-  if (cityOptions.includes(previousCity)) citySelect.value = previousCity;
-  if ((previousProfile && profileSelect.value !== previousProfile) ||
-      (previousCity && citySelect.value !== previousCity)) {
-    refreshAvailabilityHistory();
-  }
 }
 
 function renderOperations() {
@@ -329,78 +289,6 @@ function connectEventStream() {
       sseBadge.classList.add("is-disconnected");
     }
   };
-}
-
-async function refreshAvailabilityHistory() {
-  const days = document.querySelector("#history-days").value;
-  const empty = document.querySelector("#availability-empty");
-  const recordsBody = document.querySelector("#history-records");
-  const requestId = ++availabilityRequestId;
-
-  try {
-    const params = new URLSearchParams({ days });
-    const profileId = document.querySelector("#history-profile").value;
-    const city = document.querySelector("#history-city").value;
-    if (profileId) params.set("profile_id", profileId);
-    if (city) params.set("city", city);
-    const result = await api(`/api/availability/history?${params}`);
-    if (requestId !== availabilityRequestId) return;
-
-    const windows = result.windows || [];
-    recordsBody.replaceChildren();
-
-    for (const win of windows) {
-      const row = document.createElement("tr");
-
-      const cityCell = document.createElement("td");
-      cityCell.textContent = win.city;
-
-      const serviceCell = document.createElement("td");
-      const serviceTitle = document.createElement("strong");
-      serviceTitle.className = "history-available";
-      serviceTitle.textContent = win.matched_service || win.service_match;
-      serviceCell.append(serviceTitle);
-
-      const fromCell = document.createElement("td");
-      const fromTime = document.createElement("time");
-      fromTime.dateTime = win.start_at;
-      fromTime.title = `UTC: ${win.start_at}`;
-      fromTime.textContent = formatDateTime12h(win.start_at);
-      fromCell.append(fromTime);
-
-      const untilCell = document.createElement("td");
-      if (win.ongoing) {
-        const liveLabel = document.createElement("strong");
-        liveLabel.className = "history-available";
-        liveLabel.textContent = "Available now";
-        untilCell.append(liveLabel);
-      } else {
-        const untilTime = document.createElement("time");
-        untilTime.dateTime = win.end_at;
-        untilTime.title = `UTC: ${win.end_at}`;
-        untilTime.textContent = formatDateTime12h(win.end_at);
-        untilCell.append(untilTime);
-      }
-
-      const durationCell = document.createElement("td");
-      durationCell.textContent = formatDuration(win.duration_seconds, win.ongoing);
-
-      row.append(cityCell, serviceCell, fromCell, untilCell, durationCell);
-      recordsBody.append(row);
-    }
-
-    document.querySelector("#history-count").textContent =
-      result.total_windows
-        ? `${result.total_windows} availability window${result.total_windows === 1 ? "" : "s"}`
-        : "No availability windows";
-    document.querySelector("#history-timezone").textContent =
-      `Times shown in ${Intl.DateTimeFormat().resolvedOptions().timeZone || "local time"} (12-hour AM/PM)`;
-    empty.hidden = windows.length > 0;
-  } catch (error) {
-    if (requestId !== availabilityRequestId) return;
-    empty.hidden = false;
-    empty.textContent = `Could not load availability history: ${error.message}`;
-  }
 }
 
 function openDialog(profile = null) {
@@ -562,9 +450,6 @@ document.querySelector("#empty-add-profile").addEventListener("click", () => ope
 document.querySelector("#start-all-ready").addEventListener("click", startAllReady);
 document.querySelector("#stop-all-running").addEventListener("click", stopAllRunning);
 document.querySelector("#refresh").addEventListener("click", refreshProfiles);
-document.querySelector("#history-days").addEventListener("change", refreshAvailabilityHistory);
-document.querySelector("#history-profile").addEventListener("change", refreshAvailabilityHistory);
-document.querySelector("#history-city").addEventListener("change", refreshAvailabilityHistory);
 document.querySelector("#close-dialog").addEventListener("click", () => profileDialog.close());
 document.querySelector("#cancel-dialog").addEventListener("click", () => profileDialog.close());
 document.querySelector("#confirm-close").addEventListener("click", () => closeConfirmation(false));
@@ -580,7 +465,5 @@ profileForm.addEventListener("submit", saveProfile);
 noteText.addEventListener("input", updateNoteCount);
 window.addEventListener("profile-notifications-updated", renderProfiles);
 refreshProfiles();
-refreshAvailabilityHistory();
 connectEventStream();
 setInterval(refreshProfiles, 15000);
-setInterval(refreshAvailabilityHistory, 60000);

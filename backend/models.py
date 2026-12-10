@@ -1,4 +1,4 @@
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, JSON, String, func
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String, func
 from sqlalchemy.orm import relationship
 from database import Base
 
@@ -38,12 +38,6 @@ class Profile(Base):
         back_populates="profile",
         cascade="all, delete-orphan",
         order_by="ProfileRun.started_at.desc()",
-    )
-    availability_observations = relationship(
-        "AvailabilityObservation",
-        back_populates="profile",
-        cascade="all, delete-orphan",
-        order_by="AvailabilityObservation.observed_at.desc()",
     )
 
 
@@ -125,19 +119,6 @@ class ProfileRunEvent(Base):
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
     run = relationship("ProfileRun", back_populates="events")
-
-
-class AvailabilityObservation(Base):
-    __tablename__ = "availability_observations"
-
-    id = Column(Integer, primary_key=True, index=True)
-    profile_id = Column(String, ForeignKey("profiles.id"), nullable=False, index=True)
-    run_id = Column(String(100), ForeignKey("profile_runs.run_id"), nullable=True, index=True)
-    city = Column(String(100), nullable=False)
-    available_services = Column(JSON, nullable=False, default=list)
-    observed_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), index=True)
-
-    profile = relationship("Profile", back_populates="availability_observations")
 
 
 class AlertPreference(Base):

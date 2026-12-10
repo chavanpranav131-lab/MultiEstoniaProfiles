@@ -21,7 +21,6 @@
         <a href="#dashboard-overview" aria-current="page">Dashboard</a>
         <a href="#operations-board">Live operations</a>
         <a href="#profile-list">Profiles</a>
-        <a href="#availability-history">Availability history</a>
       </nav>
       <header class="topbar">
         <div>
@@ -117,53 +116,6 @@
         <h2>No profiles yet</h2>
         <p>Add an applicant profile to get started.</p>
         <button class="button button-primary" id="empty-add-profile" type="button">Add profile</button>
-      </section>
-
-      <section class="availability-panel" id="availability-history" aria-labelledby="availability-title">
-        <div class="section-heading">
-          <div>
-            <p class="eyebrow">AVAILABILITY HISTORY</p>
-            <h2 id="availability-title">Selected service windows</h2>
-          </div>
-          <label class="history-range-label" for="history-days">Range
-            <select id="history-days">
-              <option value="7">7 days</option>
-              <option value="30" selected>30 days</option>
-              <option value="90">90 days</option>
-            </select>
-          </label>
-        </div>
-        <div class="history-filters" aria-label="Filter service availability windows">
-          <label>Applicant
-            <select id="history-profile">
-              <option value="">All applicants</option>
-            </select>
-          </label>
-          <label>City
-            <select id="history-city">
-              <option value="">All cities</option>
-            </select>
-          </label>
-        </div>
-        <div class="history-table-heading">
-          <span id="history-count">Availability windows</span>
-          <span id="history-timezone"></span>
-        </div>
-        <div class="history-table-wrap">
-          <table class="history-table">
-            <thead>
-              <tr>
-                <th scope="col">City</th>
-                <th scope="col">Selected service</th>
-                <th scope="col">Available from</th>
-                <th scope="col">Available until</th>
-                <th scope="col">Duration</th>
-              </tr>
-            </thead>
-            <tbody id="history-records"></tbody>
-          </table>
-        </div>
-        <p id="availability-empty" class="timeline-empty">Selected service has not been available in this range.</p>
       </section>
     </main>
 

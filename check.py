@@ -1,5 +1,5 @@
 """
-Estonian MFA booking monitor - v10.5 (Backend 500 Resilience & Startup Retries, Hybrid Local ONNX + 2Captcha Fallback, Page 1 Render Polish, 150ms Page 3 Loop, Single-Sweep JS Calendar, Live Dashboard Telemetry, Page 3 Screenshots Preserved)
+Estonian MFA booking monitor - v10.6 (Availability History Removed, Backend 500 Resilience & Startup Retries, Hybrid Local ONNX + 2Captcha Fallback, Page 1 Render Polish, 150ms Page 3 Loop, Single-Sweep JS Calendar, Live Dashboard Telemetry, Page 3 Screenshots Preserved)
 """
 import os, re, sys, threading, time, requests
 from collections import deque
@@ -225,9 +225,6 @@ def update_backend_status(
     error_message=None,
     event_type=None,
     message=None,
-    availability_checked=False,
-    city=None,
-    available_services=None,
 ):
     body = {
         "id": PROFILE_ID,
@@ -240,9 +237,6 @@ def update_backend_status(
         "error_message": error_message,
         "event_type": event_type,
         "message": message,
-        "availability_checked": availability_checked,
-        "city": city,
-        "available_services": available_services or [],
     }
     with STATUS_UPDATE_LOCK:
         try:
@@ -978,7 +972,6 @@ def main():
         time.sleep(stagger)
 
     start = time.time()
-    last_availability_report = 0.0
     last_no_dates_notice = 0.0
     last_key, load_fails, booked = None, 0, False
 
@@ -1015,17 +1008,6 @@ def main():
                     services = get_services(page, CITY)
                     stamp = time.strftime("%H:%M:%S")
                     print(f"[{stamp}] {CITY} services:", services)
-                    if (
-                        services is not None
-                        and time.monotonic() - last_availability_report >= 60
-                    ):
-                        update_backend_status(
-                            "RUNNING",
-                            availability_checked=True,
-                            city=CITY,
-                            available_services=services,
-                        )
-                        last_availability_report = time.monotonic()
 
                     if TEST_MODE:
                         notify(f"TEST: {CITY} services right now: {services or 'none'}")

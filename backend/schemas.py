@@ -123,9 +123,6 @@ class StatusUpdateRequest(BaseModel):
         ]
     ] = None
     message: Optional[str] = Field(default=None, max_length=500)
-    availability_checked: bool = False
-    city: Optional[str] = Field(default=None, max_length=100)
-    available_services: list[str] = Field(default_factory=list, max_length=50)
 
 
 class LoginRequest(BaseModel):

@@ -45,7 +45,6 @@ from dashboard_auth import (
 from database import Base, SessionLocal, engine, get_db
 from models import (
     AlertPreference,
-    AvailabilityObservation,
     CityWatch,
     DashboardSession,
     Profile,
@@ -161,6 +160,14 @@ def migrate_profile_telemetry_columns() -> None:
 
 
 migrate_profile_telemetry_columns()
+
+
+def drop_legacy_availability_table() -> None:
+    with engine.begin() as connection:
+        connection.execute(text("DROP TABLE IF EXISTS availability_observations"))
+
+
+drop_legacy_availability_table()
 
 app = FastAPI(
     title="Visa Slot Automation Backend",
@@ -1234,13 +1241,6 @@ def clear_profile_runs(
         .filter(ProfileRunEvent.run_id.in_(run_ids))
         .delete(synchronize_session=False)
     )
-    db.query(AvailabilityObservation).filter(
-        AvailabilityObservation.profile_id == profile_id,
-        AvailabilityObservation.run_id.in_(run_ids),
-    ).update(
-        {AvailabilityObservation.run_id: None},
-        synchronize_session=False,
-    )
     deleted_run_count = (
         db.query(ProfileRun)
         .filter(ProfileRun.run_id.in_(run_ids))
@@ -1436,89 +1436,6 @@ def remove_push_subscription(
     ).delete(synchronize_session=False)
     db.commit()
     return {"enabled": False}
-
-
-@app.get("/api/availability/history")
-def availability_history(
-    days: int = Query(default=30, ge=1, le=90),
-    profile_id: Optional[str] = Query(default=None, max_length=100),
-    city: Optional[str] = Query(default=None, max_length=100),
-    _: DashboardSession = Depends(require_dashboard),
-    db: Session = Depends(get_db),
-):
-    now = datetime.now(timezone.utc)
-    cutoff = now - timedelta(days=days)
-    query = (
-        db.query(AvailabilityObservation, Profile.service_match)
-        .join(Profile, Profile.id == AvailabilityObservation.profile_id)
-        .filter(AvailabilityObservation.observed_at >= cutoff)
-    )
-    if profile_id:
-        query = query.filter(AvailabilityObservation.profile_id == profile_id)
-    if city:
-        query = query.filter(AvailabilityObservation.city == city)
-
-    rows = (
-        query.order_by(
-            AvailabilityObservation.observed_at.asc(),
-            AvailabilityObservation.id.asc(),
-        )
-        .limit(20_000)
-        .all()
-    )
-
-    max_gap = timedelta(minutes=5)
-    active_windows: dict[tuple[str, str], dict] = {}
-    closed_windows: list[dict] = []
-
-    for observation, service_match in rows:
-        obs_time = utc_datetime(observation.observed_at)
-        key = (observation.city, service_match)
-        needle = (service_match or "").strip().lower()
-        services = observation.available_services or []
-        matched = [s for s in services if needle and needle in s.lower()]
-
-        current = active_windows.get(key)
-        if matched:
-            if current and (obs_time - current["end_at"]) <= max_gap:
-                current["end_at"] = obs_time
-                current["matched_service"] = matched[0]
-            else:
-                if current:
-                    closed_windows.append(current)
-                active_windows[key] = {
-                    "city": observation.city,
-                    "service_match": service_match,
-                    "matched_service": matched[0],
-                    "start_at": obs_time,
-                    "end_at": obs_time,
-                    "is_open": True,
-                }
-        else:
-            if current:
-                current["is_open"] = False
-                closed_windows.append(current)
-                del active_windows[key]
-
-    all_windows = closed_windows + list(active_windows.values())
-    all_windows.sort(key=lambda w: w["start_at"], reverse=True)
-
-    return {
-        "days": days,
-        "total_windows": len(all_windows),
-        "windows": [
-            {
-                "city": w["city"],
-                "service_match": w["service_match"],
-                "matched_service": w["matched_service"],
-                "start_at": w["start_at"].isoformat().replace("+00:00", "Z"),
-                "end_at": w["end_at"].isoformat().replace("+00:00", "Z"),
-                "duration_seconds": max(0, int((w["end_at"] - w["start_at"]).total_seconds())),
-                "ongoing": bool(w["is_open"] and (now - w["end_at"]) <= timedelta(minutes=3)),
-            }
-            for w in all_windows[:200]
-        ],
-    }
 
 
 @app.get("/api/profiles/{profile_id}/runs", response_model=list[ProfileRunResponse])
@@ -1729,24 +1646,6 @@ def profile_report(
             ))
         story.append(Spacer(1, 3 * mm))
 
-    story.append(Paragraph("Availability history", styles["Heading2"]))
-    observations = (
-        db.query(AvailabilityObservation)
-        .filter(AvailabilityObservation.profile_id == profile_id)
-        .order_by(AvailabilityObservation.observed_at.desc())
-        .limit(30)
-        .all()
-    )
-    for observation in reversed(observations):
-        names = ", ".join(observation.available_services or []) or "No services available"
-        story.append(Paragraph(
-            f"{observation.observed_at.strftime('%Y-%m-%d %H:%M UTC')} · "
-            f"{escape(observation.city)} · {escape(names)}",
-            styles["BodyText"],
-        ))
-    if not observations:
-        story.append(Paragraph("No availability observations have been recorded.", styles["BodyText"]))
-
     story.extend([
         Spacer(1, 8 * mm),
         Paragraph("Bot screenshots", styles["Heading2"]),
@@ -1842,9 +1741,6 @@ def delete_profile(
             ) from exc
 
     screenshot_dir = profile_upload_dir(profile.id)
-    db.query(AvailabilityObservation).filter(
-        AvailabilityObservation.profile_id == profile_id
-    ).delete(synchronize_session=False)
     run_ids = [
         row[0] for row in db.query(ProfileRun.run_id).filter(
             ProfileRun.profile_id == profile_id
@@ -2055,17 +1951,6 @@ def update_profile_status(
         profile.current_stage = payload.status
         finish_run(db, run_id, payload.status)
         release_city_watch_leases(db, profile.id)
-
-    if payload.availability_checked:
-        db.add(
-            AvailabilityObservation(
-                profile_id=profile.id,
-                run_id=run_id,
-                city=payload.city or profile.city,
-                available_services=payload.available_services,
-                observed_at=datetime.now(timezone.utc),
-            )
-        )
 
     event_type = payload.event_type
     event_message = payload.message
