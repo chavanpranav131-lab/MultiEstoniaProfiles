@@ -646,6 +646,13 @@ def wait_for_dates_on_page3(page, deadline=None):
         ensure_profile_running()
 
         if not is_page3_ready(page):
+            body_snippet = " ".join(page.inner_text("body").split())[:300]
+            print(f"[DIAG] Not on Page 3! URL={page.url} | Body='{body_snippet}'")
+            send_photo(
+                page.screenshot(full_page=False),
+                f"DIAG Page 3 missing: {body_snippet[:150]}",
+                stage="diag_page3",
+            )
             set_telemetry(stage="SESSION_EXPIRED", captcha_armed=False)
             raise SessionExpired(
                 "Session expired or redirected away from Page 3; returning to monitor to re-authenticate."
@@ -763,7 +770,24 @@ def autofill_flow(page, service_label, deadline=None):
             success = True
             break
         else:
-            print(f"Page 1 CAPTCHA ({source}) rejected or didn't advance (attempt {attempt}).")
+            err_texts = [
+                t.strip()
+                for t in page.locator(
+                    ".alert, .error, .invalid-feedback, .help-block, .form-error-message, [role='alert'], .text-danger"
+                ).all_inner_texts()
+                if t.strip()
+            ][:5]
+            body_snippet = " ".join(page.inner_text("body").split())[:300]
+            print(
+                f"Page 1 CAPTCHA ({source}) rejected or didn't advance (attempt {attempt}). "
+                f"URL={page.url} | Errors={err_texts} | Body='{body_snippet}'"
+            )
+            if attempt == 1:
+                send_photo(
+                    page.screenshot(full_page=False),
+                    f"DIAG Page 1 reject ({source}): {err_texts or body_snippet[:120]}",
+                    stage="diag_page1",
+                )
             if captcha_id:
                 try:
                     solver.report(captcha_id, False)
@@ -846,6 +870,7 @@ def autofill_flow(page, service_label, deadline=None):
             break
         elif page1_visible:
             set_telemetry(stage="SESSION_EXPIRED", captcha_armed=False)
+
             raise SessionExpired(
                 "Session expired during final submission (redirected to Page 1 without confirmation); re-authenticating."
             )
