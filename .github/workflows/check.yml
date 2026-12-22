@@ -49,7 +49,7 @@ jobs:
           TEST_MODE: ${{ github.event.inputs.test }}
           AUTOFILL: "1"
           LOOP_SECONDS: "19800"
-          INTERVAL_SECONDS: "1"
+          INTERVAL_SECONDS: "2"
           REALERT_SECONDS: "900"
 
       - name: Start next run (self-chain)
