@@ -932,15 +932,24 @@ def autofill_flow(page, service_label, deadline=None):
 def load_page(page):
     set_telemetry(stage="PAGE_1_LOADING", captcha_armed=False)
     for attempt in range(3):
+        resp = None
         try:
             ensure_profile_running()
-            page.goto(URL, wait_until="domcontentloaded", timeout=40000)
+            resp = page.goto(URL, wait_until="domcontentloaded", timeout=40000)
             page.wait_for_selector("#broneering_esindus", timeout=30000)
             return True
         except (MonitoringStopped, requests.RequestException):
             raise
         except Exception as e:
-            print(f"Load attempt {attempt + 1} failed:", e)
+            status = resp.status if resp else "no-response"
+            try:
+                title = page.title()
+                snippet = " ".join(page.inner_text("body").split())[:180]
+            except Exception:
+                title, snippet = "", ""
+            print(f"Load attempt {attempt + 1} failed (HTTP {status} | title='{title}'): {e}")
+            if snippet and attempt == 0:
+                print(f"Page body snippet: '{snippet}'")
             page.wait_for_timeout(2000)
     return False
 
@@ -1018,6 +1027,14 @@ def main():
                             event_type="ERROR",
                             message="Appointment site did not load after three attempts.",
                         )
+                    if load_fails >= 5:
+                        print("5 consecutive load failures (likely IP block/rate-limit); exiting to self-chain on a fresh IP...")
+                        update_backend_status(
+                            "RUNNING",
+                            event_type="ERROR",
+                            message="Site blocked or unreachable on this runner IP; rotating to a fresh runner.",
+                        )
+                        break
                     try:
                         page.close()
                         context.close()
