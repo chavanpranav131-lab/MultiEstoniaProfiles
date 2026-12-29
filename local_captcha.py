@@ -1,6 +1,6 @@
 """
 Lightweight CPU ONNX CAPTCHA solver for broneering.mfa.ee
-Reusable for both live testing and check.py hybrid integration.
+Pre-warmed at startup with tuned CPU thread count for minimal first-solve latency.
 """
 import io
 import json
@@ -8,8 +8,9 @@ import os
 import time
 import numpy as np
 import onnxruntime as ort
-ort.set_default_logger_severity(3)
 from PIL import Image
+
+ort.set_default_logger_severity(3)
 
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
@@ -31,8 +32,21 @@ class LocalCaptchaSolver:
         self.img_w = meta.get("img_w", 192)
         self.img_h = meta.get("img_h", 64)
 
-        self.session = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+        sess_opts = ort.SessionOptions()
+        sess_opts.intra_op_num_threads = min(2, os.cpu_count() or 2)
+        sess_opts.inter_op_num_threads = 1
+        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+
+        self.session = ort.InferenceSession(
+            model_path,
+            sess_options=sess_opts,
+            providers=["CPUExecutionProvider"],
+        )
         self.input_name = self.session.get_inputs()[0].name
+
+        # Warm up execution graph so the very first live CAPTCHA runs at ~5-10ms instead of ~24ms
+        dummy = np.zeros((1, 3, self.img_h, self.img_w), dtype=np.float32)
+        self.session.run(None, {self.input_name: dummy})
 
     def _preprocess(self, png_bytes: bytes) -> np.ndarray:
         img = Image.open(io.BytesIO(png_bytes)).convert("RGB")

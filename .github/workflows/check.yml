@@ -38,21 +38,34 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r runner-requirements.txt
 
-      - name: Detect Playwright version
+      - name: Check pre-installed Google Chrome
+        id: chrome
+        run: |
+          if command -v google-chrome >/dev/null 2>&1; then
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+            google-chrome --version
+          else
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Detect Playwright version (fallback only)
+        if: steps.chrome.outputs.installed != 'true'
         id: pw
         run: |
           PW_VER=$(python -c "import importlib.metadata; print(importlib.metadata.version('playwright'))")
           test -n "$PW_VER"
           echo "version=${PW_VER}" >> "$GITHUB_OUTPUT"
 
-      - name: Cache Playwright browsers
+      - name: Cache Playwright browsers (fallback only)
+        if: steps.chrome.outputs.installed != 'true'
         id: pw-cache
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ steps.pw.outputs.version }}
 
-      - name: Install Playwright Chromium
+      - name: Install Playwright Chromium (fallback only)
+        if: steps.chrome.outputs.installed != 'true'
         run: |
           if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
             playwright install --with-deps chromium
@@ -68,14 +81,16 @@ jobs:
           TWOCAPTCHA_API_KEY: ${{ secrets.TWOCAPTCHA_API_KEY }}
           BACKEND_URL: ${{ secrets.BACKEND_URL }}
           API_SECRET: ${{ secrets.API_SECRET }}
-          PROXY_URL: ${{ secrets.PROXY_URL }}
           PROFILE_ID: ${{ github.event.inputs.profile_id }}
           TEST_MODE: ${{ github.event.inputs.test }}
           WAF_ROTATIONS: ${{ github.event.inputs.waf_rotations }}
+          USE_SYSTEM_CHROME: "1"
           AUTOFILL: "1"
           LOOP_SECONDS: "19800"
           INTERVAL_SECONDS: "1.5"
           REALERT_SECONDS: "900"
+          LOCAL_CONF_THRESHOLD: "0.45"
+          FINAL_CONF_THRESHOLD: "0.45"
 
       - name: Start next run (self-chain)
         if: (success() || failure()) && github.event.inputs.test != '1' && hashFiles('debug/booked.flag') == '' && hashFiles('debug/stopped.flag') == ''
