@@ -8,6 +8,7 @@ import os
 import time
 import numpy as np
 import onnxruntime as ort
+ort.set_default_logger_severity(3)
 from PIL import Image
 
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)

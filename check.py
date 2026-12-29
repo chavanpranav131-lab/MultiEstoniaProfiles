@@ -1,11 +1,43 @@
 """
-Estonian MFA booking monitor - v10.6 (Availability History Removed, Backend 500 Resilience & Startup Retries, Hybrid Local ONNX + 2Captcha Fallback, Page 1 Render Polish, 150ms Page 3 Loop, Single-Sweep JS Calendar, Live Dashboard Telemetry, Page 3 Screenshots Preserved)
+Estonian MFA booking monitor - v11.0
+F5 WAF Fast-Fail & Fingerprint Hygiene, Hybrid Local ONNX + 2Captcha (6-char strict, 25s cap),
+Page 1 Race-Free Flow, Label-Matched Page 2 JS Fill, Multi-Date Page 3 Scan, Uuenda Keep-Alive,
+Async Hot-Path Telemetry, Immediate Stop Propagation.
 """
-import os, re, sys, threading, time, requests
-from urllib.parse import unquote, urlsplit
+import os
+import re
+import sys
+import threading
+import time
 from collections import deque
-from twocaptcha import TwoCaptcha
+from urllib.parse import unquote, urlsplit
+
+import requests
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_playwright
+from twocaptcha import TwoCaptcha
+
+FLAG_DIR = "debug"
+OUT = "/dev/shm/estonia_debug" if os.path.isdir("/dev/shm") else "debug"
+os.makedirs(FLAG_DIR, exist_ok=True)
+os.makedirs(OUT, exist_ok=True)
+
+
+def _write_flag(name: str, content: str) -> None:
+    try:
+        with open(os.path.join(FLAG_DIR, name), "w", encoding="utf-8") as flag:
+            flag.write(content)
+    except OSError as exc:
+        print(f"Could not write flag {name}: {exc}")
+
+
+def _require_env(key: str) -> str:
+    val = os.environ.get(key, "").strip()
+    if not val:
+        print(f"FATAL: Missing required environment variable: {key}")
+        _write_flag("stopped.flag", f"missing env {key}")
+        sys.exit(1)
+    return val
+
 
 try:
     from local_captcha import LocalCaptchaSolver
@@ -13,34 +45,31 @@ except Exception as _imp_exc:
     LocalCaptchaSolver = None
     print(f"[CAPTCHA] local_captcha import skipped ({_imp_exc}); using 2Captcha only.")
 
-TOKEN = os.environ["TG_TOKEN"]
-CHAT_IDS = [c.strip() for c in os.environ["TG_CHAT_ID"].split(",") if c.strip()]
-TWOCAPTCHA_API_KEY = os.environ["TWOCAPTCHA_API_KEY"]
+TOKEN = _require_env("TG_TOKEN")
+CHAT_IDS = [c.strip() for c in _require_env("TG_CHAT_ID").split(",") if c.strip()]
+TWOCAPTCHA_API_KEY = _require_env("TWOCAPTCHA_API_KEY")
+BACKEND_URL = _require_env("BACKEND_URL").rstrip("/")
+API_SECRET = _require_env("API_SECRET")
+PROFILE_ID = _require_env("PROFILE_ID")
+
 TEST_MODE = os.environ.get("TEST_MODE") == "1"
 AUTOFILL = os.environ.get("AUTOFILL", "1") == "1"
 CITY = os.environ.get("CITY", "New Delhi")
 SERVICE_MATCH = os.environ.get("SERVICE_MATCH", "Long-stay")
 NOTE_TEXT = os.environ.get("NOTE_TEXT", "Long-stay visa (D-visa) application")
 LOOP_SECONDS = int(os.environ.get("LOOP_SECONDS", "19800"))
-INTERVAL = float(os.environ.get("INTERVAL_SECONDS", "1"))
+INTERVAL = float(os.environ.get("INTERVAL_SECONDS", "1.5"))
 REALERT = int(os.environ.get("REALERT_SECONDS", "900"))
 LOCAL_CONF_THRESHOLD = float(os.environ.get("LOCAL_CONF_THRESHOLD", "0.45"))
+FINAL_CONF_THRESHOLD = float(os.environ.get("FINAL_CONF_THRESHOLD", "0.70"))
 MAX_BACKEND_FAILS = int(os.environ.get("MAX_BACKEND_FAILS", "5"))
-URL = "https://broneering.mfa.ee/en/"
-BACKEND_URL = os.environ["BACKEND_URL"].rstrip("/")
-API_SECRET = os.environ["API_SECRET"]
-PROFILE_ID = os.environ["PROFILE_ID"]
+WAF_ROTATIONS = int(os.environ.get("WAF_ROTATIONS", "0") or "0")
+MAX_WAF_ROTATIONS = int(os.environ.get("MAX_WAF_ROTATIONS", "4"))
 ACTIVE_RUN_ID = os.environ.get("GITHUB_RUN_ID")
+URL = "https://broneering.mfa.ee/en/"
 API = f"https://api.telegram.org/bot{TOKEN}"
 
-# Keep workflow flags in 'debug' so GitHub Actions detects booked.flag / stopped.flag reliably;
-# use RAM-backed /dev/shm for zero-latency temporary CAPTCHA image I/O.
-FLAG_DIR = "debug"
-OUT = "/dev/shm/estonia_debug" if os.path.isdir("/dev/shm") else "debug"
-os.makedirs(FLAG_DIR, exist_ok=True)
-os.makedirs(OUT, exist_ok=True)
-
-solver = TwoCaptcha(TWOCAPTCHA_API_KEY, pollingInterval=1)
+solver = TwoCaptcha(TWOCAPTCHA_API_KEY, pollingInterval=1, defaultTimeout=25)
 
 local_solver = None
 if LocalCaptchaSolver is not None:
@@ -50,7 +79,10 @@ if LocalCaptchaSolver is not None:
             model_path=os.path.join(_base_dir, "models", "captcha_model.onnx"),
             charset_path=os.path.join(_base_dir, "models", "charset.json"),
         )
-        print(f"[CAPTCHA] Local ONNX solver loaded (conf threshold={LOCAL_CONF_THRESHOLD:.2f}).")
+        print(
+            f"[CAPTCHA] Local ONNX solver loaded "
+            f"(page1/presolve>={LOCAL_CONF_THRESHOLD:.2f}, final>={FINAL_CONF_THRESHOLD:.2f})."
+        )
     except Exception as _onnx_exc:
         local_solver = None
         print(f"[CAPTCHA] Local ONNX solver unavailable ({_onnx_exc}); using 2Captcha only.")
@@ -61,23 +93,21 @@ BACKEND_FAIL_COUNT = 0
 LIVE_LOG_BUFFER = deque(maxlen=40)
 LIVE_LOG_LOCK = threading.Lock()
 STATUS_UPDATE_LOCK = threading.Lock()
-ROLE = "MASTER"
-DATES_OPEN = False
+STOP_EVENT = threading.Event()
 CURRENT_STAGE = "STARTING"
 CAPTCHA_ARMED = False
 LAST_POLL_MS = None
-telegram_failed = False
 upload_threads = []
 
 
 def set_telemetry(stage=None, captcha_armed=None, poll_ms=None):
     global CURRENT_STAGE, CAPTCHA_ARMED, LAST_POLL_MS
     if stage is not None:
-        CURRENT_STAGE = stage
+        CURRENT_STAGE = str(stage)[:60]
     if captcha_armed is not None:
         CAPTCHA_ARMED = bool(captcha_armed)
     if poll_ms is not None:
-        LAST_POLL_MS = int(poll_ms)
+        LAST_POLL_MS = max(0, min(int(poll_ms), 60000))
 
 
 class LiveLogStream:
@@ -119,8 +149,9 @@ if not isinstance(sys.stdout, LiveLogStream):
 def current_live_logs():
     with LIVE_LOG_LOCK:
         lines = list(LIVE_LOG_BUFFER)
-        if sys.stdout.pending:
-            lines.append(sys.stdout.pending)
+        pending = getattr(sys.stdout, "pending", "")
+        if pending:
+            lines.append(pending)
     return "\n".join(lines)[-8000:]
 
 
@@ -145,9 +176,7 @@ def backend_headers():
 
 
 def profile_stagger_seconds() -> float:
-    # Tight 0.0s..2.0s micro-stagger so all profiles enter concurrently without burst collision
-    digits = re.sub(r"\D", "", PROFILE_ID)
-    idx = int(digits) if digits else sum(ord(c) for c in PROFILE_ID)
+    idx = sum((i + 1) * ord(c) for i, c in enumerate(PROFILE_ID))
     return float((idx % 5) * 0.5)
 
 
@@ -165,37 +194,36 @@ def load_backend_profile():
     if not payload.get("enabled") or not profile or profile.get("status") != "RUNNING":
         return False
 
-    global CITY, SERVICE_MATCH, NOTE_TEXT, ROLE, DATES_OPEN
-    ROLE = payload.get("role", "MASTER")
-    DATES_OPEN = bool(payload.get("dates_open", False))
-    CITY = profile.get("city") or CITY
-    SERVICE_MATCH = profile.get("service_match") or SERVICE_MATCH
-    NOTE_TEXT = profile.get("note_text") or NOTE_TEXT
-    PROFILE["first name"] = profile.get("first_name", "")
-    PROFILE["surname"] = profile.get("surname", "")
-    PROFILE["date of birth"] = profile.get("dob", "")
-    PROFILE["phone"] = profile.get("phone", "")
-    PROFILE["e-mail"] = profile.get("email", "")
-    PROFILE["visa application number"] = profile.get("visa_app_no", "")
+    global CITY, SERVICE_MATCH, NOTE_TEXT
+    CITY = (profile.get("city") or CITY).strip()
+    SERVICE_MATCH = (profile.get("service_match") or SERVICE_MATCH).strip()
+    NOTE_TEXT = (profile.get("note_text") or NOTE_TEXT).strip()
+    PROFILE["first name"] = (profile.get("first_name") or "").strip()
+    PROFILE["surname"] = (profile.get("surname") or "").strip()
+    PROFILE["date of birth"] = (profile.get("dob") or "").strip()
+    PROFILE["phone"] = re.sub(r"[\s()-]+", "", (profile.get("phone") or "").strip())
+    PROFILE["e-mail"] = (profile.get("email") or "").strip()
+    PROFILE["visa application number"] = (profile.get("visa_app_no") or "").strip()
     return True
 
 
 def ensure_profile_running():
     global LAST_PROFILE_CHECK, BACKEND_FAIL_COUNT
+    if STOP_EVENT.is_set():
+        raise MonitoringStopped(f"Profile {PROFILE_ID} stop signal received.")
     if time.monotonic() - LAST_PROFILE_CHECK < 60:
         return
     try:
         if not load_backend_profile():
+            STOP_EVENT.set()
             raise MonitoringStopped(f"Profile {PROFILE_ID} is no longer RUNNING.")
         BACKEND_FAIL_COUNT = 0
         LAST_PROFILE_CHECK = time.monotonic()
     except requests.RequestException as exc:
         BACKEND_FAIL_COUNT += 1
-        print(f"Backend profile check failed ({BACKEND_FAIL_COUNT}/{MAX_BACKEND_FAILS}): {exc}")
-        if BACKEND_FAIL_COUNT >= MAX_BACKEND_FAILS:
-            raise
-        # Retry in 15s without interrupting Page 3 polling
-        LAST_PROFILE_CHECK = time.monotonic() - 45
+        print(f"Backend profile check failed ({BACKEND_FAIL_COUNT}): {exc}")
+        # Never kill active monitoring during a temporary Render outage; retry in 30s
+        LAST_PROFILE_CHECK = time.monotonic() - 30
 
 
 def broadcast_dates_open():
@@ -211,13 +239,13 @@ def broadcast_dates_open():
                 },
                 timeout=10,
             )
-            response.raise_for_status()
-            print(
-                f"[{time.strftime('%H:%M:%S')}] Broadcast dates-open signal "
-                f"for {CITY} / {SERVICE_MATCH}."
-            )
-        except Exception as exc:
-            print(f"Could not broadcast available dates: {exc}")
+            if response.status_code == 200:
+                print(
+                    f"[{time.strftime('%H:%M:%S')}] Broadcast dates-open signal "
+                    f"for {CITY} / {SERVICE_MATCH}."
+                )
+        except Exception:
+            pass
 
     upload_threads[:] = [th for th in upload_threads if th.is_alive()]
     t = threading.Thread(target=_send, daemon=True)
@@ -236,12 +264,12 @@ def update_backend_status(
         "status": status,
         "active_run_id": ACTIVE_RUN_ID,
         "live_logs": current_live_logs(),
-        "current_stage": CURRENT_STAGE,
+        "current_stage": CURRENT_STAGE[:60],
         "captcha_armed": CAPTCHA_ARMED,
         "poll_ms": LAST_POLL_MS,
         "error_message": error_message,
         "event_type": event_type,
-        "message": message,
+        "message": message[:500] if message else None,
     }
     with STATUS_UPDATE_LOCK:
         try:
@@ -249,36 +277,60 @@ def update_backend_status(
                 f"{BACKEND_URL}/api/profile/status",
                 headers=backend_headers(),
                 json=body,
-                timeout=30,
+                timeout=15,
             )
             response.raise_for_status()
         except requests.HTTPError as exc:
             if status == "RUNNING" and exc.response is not None and exc.response.status_code == 409:
+                STOP_EVENT.set()
                 raise MonitoringStopped(f"Profile {PROFILE_ID} is no longer RUNNING.") from exc
             print(f"Could not update backend status to {status}: {exc}")
         except requests.RequestException as exc:
             print(f"Could not update backend status to {status}: {exc}")
 
 
+def update_backend_status_async(status, error_message=None, event_type=None, message=None):
+    """Non-blocking status/event update so Render latency never stalls the booking hot path."""
+    def _worker():
+        try:
+            update_backend_status(status, error_message=error_message, event_type=event_type, message=message)
+        except MonitoringStopped:
+            STOP_EVENT.set()
+
+    upload_threads[:] = [th for th in upload_threads if th.is_alive()]
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    upload_threads.append(t)
+
+
 def publish_live_logs(stop_event):
     while not stop_event.wait(8):
+        if STOP_EVENT.is_set():
+            return
         try:
             update_backend_status("RUNNING")
         except MonitoringStopped:
+            STOP_EVENT.set()
             return
 
 
-def notify(msg):
-    global telegram_failed
-    for cid in CHAT_IDS:
-        try:
-            r = requests.post(f"{API}/sendMessage", data={"chat_id": cid, "text": msg[:4000]}, timeout=30)
-            if r.status_code != 200:
-                print("Telegram REJECTED:", r.json().get("description"))
-                telegram_failed = True
-        except Exception as e:
-            print("Telegram error:", e)
-            telegram_failed = True
+def notify(msg, blocking=False):
+    def _send():
+        for cid in CHAT_IDS:
+            try:
+                r = requests.post(f"{API}/sendMessage", data={"chat_id": cid, "text": msg[:4000]}, timeout=20)
+                if r.status_code != 200:
+                    print("Telegram REJECTED:", r.text[:200])
+            except Exception as e:
+                print("Telegram error:", e)
+
+    if blocking:
+        _send()
+        return
+    upload_threads[:] = [th for th in upload_threads if th.is_alive()]
+    t = threading.Thread(target=_send, daemon=True)
+    t.start()
+    upload_threads.append(t)
 
 
 def _upload_photo_worker(data: bytes, caption: str, stage: str):
@@ -323,7 +375,7 @@ def send_photo(data: bytes, caption: str, stage: str = "general", blocking: bool
 def create_fast_context(browser):
     major_ver = browser.version.split(".")[0] if getattr(browser, "version", "") else "131"
     context_kwargs = {
-        "viewport": {"width": 1280, "height": 1600},
+        "viewport": {"width": 1366, "height": 900},
         "locale": "en-US",
         "user_agent": (
             f"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -351,14 +403,26 @@ def create_fast_context(browser):
     context.set_default_timeout(15000)
     page = context.new_page()
 
-    def handle_route(route):
-        if route.request.resource_type in ("font", "media"):
-            route.abort()
-        else:
-            route.continue_()
-
-    page.route("**/*", handle_route)
+    # Abort only heavy fonts/media by extension glob instead of intercepting every HTML/XHR request
+    page.route(
+        re.compile(r"\.(?:woff2?|ttf|otf|eot|mp4|webm|mp3|ogg)(?:\?.*)?$", re.I),
+        lambda route: route.abort(),
+    )
     return context, page
+
+
+def check_waf_page(page, resp=None):
+    try:
+        title = (page.title() or "").strip().lower()
+    except Exception:
+        title = ""
+    if "request rejected" in title:
+        try:
+            snippet = " ".join(page.inner_text("body").split())[:180]
+        except Exception:
+            snippet = title
+        status = resp.status if resp else "?"
+        raise WafBlocked(f"F5 WAF rejected request (HTTP {status}): {snippet}")
 
 
 def get_services(page, city):
@@ -373,54 +437,107 @@ def get_services(page, city):
         return None
 
     try:
-        with page.expect_response(lambda r: "broneering" in r.url and r.status == 200, timeout=5000):
+        with page.expect_response(
+            lambda r: r.request.resource_type in ("xhr", "fetch") and r.status == 200,
+            timeout=4000,
+        ):
             sel.select_option(label=label)
-        page.wait_for_timeout(60)
+        page.wait_for_timeout(40)
     except Exception:
-        sel.select_option(label=label)
-        for _ in range(12):
-            page.wait_for_timeout(150)
+        # Response may already have arrived or used a form/JS update; poll dropdown briefly
+        for _ in range(10):
             opts = [o.strip() for o in page.locator("#broneering_toiming option").all_inner_texts()]
             if [o for o in opts if o]:
                 break
+            page.wait_for_timeout(120)
 
     opts = [o.strip() for o in page.locator("#broneering_toiming option").all_inner_texts()]
     return [o for o in opts if o]
 
 
+def ensure_service_selected(page, service_label):
+    """Selects the service only if not already selected, waiting for any XHR update to settle."""
+    sel = page.locator("#broneering_toiming")
+    if sel.count() == 0:
+        return
+    try:
+        current_text = sel.evaluate("el => el.options[el.selectedIndex]?.text?.trim() || ''")
+        if current_text == service_label:
+            return
+        try:
+            with page.expect_response(
+                lambda r: r.request.resource_type in ("xhr", "fetch") and r.status == 200,
+                timeout=1500,
+            ):
+                sel.select_option(label=service_label, timeout=3000)
+        except Exception:
+            sel.select_option(label=service_label, timeout=3000)
+    except Exception:
+        pass
+
+
 def fill_page2_instant(page, profile_dict):
-    """Populates all 6 Page 2 fields in one ~15ms JS evaluation instead of 6 sequential round-trips."""
-    ordered_values = [
-        str(profile_dict["first name"]),
-        str(profile_dict["surname"]),
-        str(profile_dict["date of birth"]),
-        str(profile_dict["phone"]),
-        str(profile_dict["e-mail"]),
-        str(profile_dict["visa application number"]),
+    """
+    Populates all 6 Page 2 fields in one ~15ms JS evaluation.
+    Matches inputs by associated <label> text first, falling back to visible DOM order.
+    """
+    ordered_fields = [
+        ("first name", str(profile_dict["first name"])),
+        ("surname", str(profile_dict["surname"])),
+        ("date of birth", str(profile_dict["date of birth"])),
+        ("phone", str(profile_dict["phone"])),
+        ("e-mail", str(profile_dict["e-mail"])),
+        ("application number", str(profile_dict["visa application number"])),
     ]
-    if any(not v for v in ordered_values):
+    if any(not v for _, v in ordered_fields):
         raise RuntimeError("Missing required profile field value for Page 2.")
 
     filled_count = page.evaluate(
-        """(vals) => {
-            const inputs = Array.from(
+        """(fields) => {
+            const visibleInputs = Array.from(
                 document.querySelectorAll("input[type='text'], input[type='email'], input[type='tel'], input:not([type])")
-            ).filter(el => el.offsetParent !== null);
-            if (inputs.length < vals.length) return inputs.length;
-            vals.forEach((val, idx) => {
-                const el = inputs[idx];
+            ).filter(el => el.offsetParent !== null && !el.disabled && !el.readOnly);
+
+            const used = new Set();
+            const findByLabel = (needle) => {
+                const labels = Array.from(document.querySelectorAll("label"));
+                for (const lbl of labels) {
+                    if ((lbl.innerText || "").toLowerCase().includes(needle)) {
+                        const forId = lbl.getAttribute("for");
+                        let el = forId ? document.getElementById(forId) : null;
+                        if (!el) el = lbl.querySelector("input");
+                        if (!el && lbl.nextElementSibling) {
+                            el = lbl.nextElementSibling.matches("input")
+                                ? lbl.nextElementSibling
+                                : lbl.nextElementSibling.querySelector("input");
+                        }
+                        if (el && visibleInputs.includes(el) && !used.has(el)) return el;
+                    }
+                }
+                return null;
+            };
+
+            let count = 0;
+            fields.forEach(([needle, val], idx) => {
+                let el = findByLabel(needle);
+                if (!el && visibleInputs[idx] && !used.has(visibleInputs[idx])) {
+                    el = visibleInputs[idx];
+                }
+                if (!el) return;
+                used.add(el);
                 el.focus();
                 el.value = val;
                 el.dispatchEvent(new Event('input', { bubbles: true }));
                 el.dispatchEvent(new Event('change', { bubbles: true }));
                 el.blur();
+                count += 1;
             });
-            return vals.length;
+            return count;
         }""",
-        ordered_values,
+        ordered_fields,
     )
-    if filled_count < len(ordered_values):
-        raise RuntimeError(f"Expected 6 Page 2 inputs, found {filled_count}.")
+    if filled_count < len(ordered_fields):
+        raise RuntimeError(f"Expected 6 Page 2 inputs, filled {filled_count}.")
 
 
 def captcha_input(page):
@@ -440,21 +557,35 @@ def captcha_image(page):
 
 
 def refresh_captcha_fast(page):
-    """Clicks 'Uuenda' and waits only until the new CAPTCHA image pixels finish loading (~150-300ms)."""
+    """Clicks 'Uuenda' and waits for the refreshed image HTTP response (works even if src URL does not change)."""
     refresh_btn = page.get_by_role("button", name=re.compile("Uuenda|refresh|reload", re.I))
     if refresh_btn.count() == 0:
         return
-    img_el = captcha_image(page)
-    old_src = img_el.get_attribute("src") or ""
-    refresh_btn.first.click()
     try:
-        page.wait_for_function(
-            """([img, prev]) => img && img.complete && img.naturalWidth > 0 && (img.getAttribute('src') || '') !== prev""",
-            arg=[img_el.element_handle(), old_src],
+        with page.expect_response(
+            lambda r: (
+                r.status == 200
+                and (
+                    r.request.resource_type == "image"
+                    or "captcha" in r.url.lower()
+                    or r.headers.get("content-type", "").startswith("image/")
+                )
+            ),
             timeout=3000,
+        ):
+            refresh_btn.first.click()
+    except Exception:
+        page.wait_for_timeout(250)
+
+    try:
+        img_el = captcha_image(page)
+        page.wait_for_function(
+            "img => img && img.complete && img.naturalWidth > 0",
+            arg=img_el.element_handle(),
+            timeout=1500,
         )
     except Exception:
-        page.wait_for_timeout(350)
+        pass
 
 
 def solve_captcha_bytes_with_2captcha(png_bytes: bytes, stage: str):
@@ -462,8 +593,8 @@ def solve_captcha_bytes_with_2captcha(png_bytes: bytes, stage: str):
     with open(captcha_path, "wb") as f:
         f.write(png_bytes)
     try:
-        result = solver.normal(captcha_path, caseSensitive=1)
-        code = result.get("code", "").strip()
+        result = solver.normal(captcha_path, caseSensitive=0, minLen=6, maxLen=6)
+        code = (result.get("code") or "").strip().lower()
         cid = result.get("captchaId")
         print(f"[{stage}] 2Captcha solved text: '{code}' (ID: {cid})")
         return code, cid
@@ -474,7 +605,12 @@ def solve_captcha_bytes_with_2captcha(png_bytes: bytes, stage: str):
             pass
 
 
-def solve_captcha_bytes_hybrid(png_bytes: bytes, stage: str, attempt: int = 1):
+def solve_captcha_bytes_hybrid(
+    png_bytes: bytes,
+    stage: str,
+    attempt: int = 1,
+    conf_threshold: float = LOCAL_CONF_THRESHOLD,
+):
     """
     Hybrid solver: tries local ONNX model first on attempts 1 & 2 (~10ms, $0),
     then automatically falls back to 2Captcha on low confidence, wrong length, error, or attempt >= 3.
@@ -483,11 +619,11 @@ def solve_captcha_bytes_hybrid(png_bytes: bytes, stage: str, attempt: int = 1):
     if local_solver is not None and attempt <= 2:
         try:
             pred, conf, ms = local_solver.solve(png_bytes)
-            if len(pred) == 6 and conf >= LOCAL_CONF_THRESHOLD:
+            if len(pred) == 6 and conf >= conf_threshold:
                 print(f"[{stage}] LOCAL solved '{pred}' (conf={conf:.2f}, {ms:.1f}ms)")
                 return pred, None, "LOCAL"
             print(
-                f"[{stage}] LOCAL low confidence '{pred}' (conf={conf:.2f}, {ms:.1f}ms) "
+                f"[{stage}] LOCAL low confidence '{pred}' (conf={conf:.2f}, {ms:.1f}ms, req>={conf_threshold:.2f}) "
                 "-> falling back to 2Captcha"
             )
         except Exception as exc:
@@ -497,7 +633,13 @@ def solve_captcha_bytes_hybrid(png_bytes: bytes, stage: str, attempt: int = 1):
     return code, cid, "2CAPTCHA"
 
 
-def solve_captcha_hybrid(page, stage, attempt=1, settle_ms=100):
+def solve_captcha_hybrid(
+    page,
+    stage,
+    attempt=1,
+    settle_ms=80,
+    conf_threshold=LOCAL_CONF_THRESHOLD,
+):
     try:
         if settle_ms > 0:
             page.wait_for_timeout(settle_ms)
@@ -511,12 +653,18 @@ def solve_captcha_hybrid(page, stage, attempt=1, settle_ms=100):
         except Exception:
             pass
         png_bytes = img_el.screenshot()
-        captcha_text, captcha_id, source = solve_captcha_bytes_hybrid(png_bytes, stage, attempt=attempt)
+        captcha_text, captcha_id, source = solve_captcha_bytes_hybrid(
+            png_bytes,
+            stage,
+            attempt=attempt,
+            conf_threshold=conf_threshold,
+        )
 
-        if len(captcha_text) >= 3:
+        if len(captcha_text) == 6:
             captcha_input(page).fill(captcha_text)
             return captcha_text, captcha_id, source
         else:
+            print(f"[{stage}] Discarding invalid {source} CAPTCHA length ({len(captcha_text)}): '{captcha_text}'")
             if captcha_id:
                 try:
                     solver.report(captcha_id, False)
@@ -528,13 +676,14 @@ def solve_captcha_hybrid(page, stage, attempt=1, settle_ms=100):
     return None, None, "NONE"
 
 
-def click_next(page, name_pat="next page|book the appointment", wait_ms=150):
+def click_next(page, name_pat="next page|book the appointment", wait_ms=120):
     btn = page.get_by_role("button", name=re.compile(name_pat, re.I)).first
     try:
         with page.expect_navigation(wait_until="domcontentloaded", timeout=15000):
             btn.click()
     except Exception:
         page.wait_for_load_state("domcontentloaded")
+    check_waf_page(page)
     if wait_ms > 0:
         page.wait_for_timeout(wait_ms)
 
@@ -557,10 +706,26 @@ def fill_page3_note(page):
         pass
 
 
+def ensure_time_slot_checked(page):
+    """Ensures a non-disabled time-slot checkbox is checked. Returns True if one is selected."""
+    checked = page.locator("input[type=checkbox]:not([disabled]):checked")
+    if checked.count() > 0:
+        return True
+    unchecked = page.locator("input[type=checkbox]:not([disabled]):not(:checked)")
+    if unchecked.count() > 0:
+        first_time = unchecked.first
+        first_time.check()
+        if not first_time.is_checked():
+            first_time.click()
+        return first_time.is_checked()
+    return False
+
+
 def pick_first_slot(page, max_forward_months=2):
     """
     Scans every visible selectable date across current + next `max_forward_months` months.
-    If a selectable date has 0 free time slots, immediately checks the next selectable date.
+    Uses XHR-aware waiting on day click so empty days fail fast instead of burning 1.2s each,
+    and supports both unchecked and auto-checked time-slot checkboxes.
     """
     day_selectors = [
         ".flatpickr-day:not(.flatpickr-disabled):not(.prevMonthDay):not(.nextMonthDay)",
@@ -594,39 +759,52 @@ def pick_first_slot(page, max_forward_months=2):
         )
 
         for day_idx in range(day_count):
-            clicked = page.evaluate(
-                """([selectors, targetIdx]) => {
-                    for (const sel of selectors) {
-                        const visible = Array.from(document.querySelectorAll(sel)).filter((el) => {
-                            const rect = el.getBoundingClientRect();
-                            return el.offsetParent !== null && rect.width > 0 && rect.height > 0;
-                        });
-                        if (visible.length > targetIdx) {
-                            visible[targetIdx].click();
-                            return true;
+            def _click_day():
+                return page.evaluate(
+                    """([selectors, targetIdx]) => {
+                        for (const sel of selectors) {
+                            const visible = Array.from(document.querySelectorAll(sel)).filter((el) => {
+                                const rect = el.getBoundingClientRect();
+                                return el.offsetParent !== null && rect.width > 0 && rect.height > 0;
+                            });
+                            if (visible.length > targetIdx) {
+                                visible[targetIdx].click();
+                                return true;
+                            }
                         }
-                    }
-                    return false;
-                }""",
-                [day_selectors, day_idx],
-            )
+                        return false;
+                    }""",
+                    [day_selectors, day_idx],
+                )
+
+            clicked = False
+            try:
+                with page.expect_response(
+                    lambda r: r.request.resource_type in ("xhr", "fetch") and r.status == 200,
+                    timeout=600,
+                ):
+                    clicked = _click_day()
+                page.wait_for_timeout(40)
+            except Exception:
+                # Either no XHR was triggered (static slots) or it already resolved
+                if not clicked:
+                    clicked = _click_day()
+                page.wait_for_timeout(120)
+
             if not clicked:
                 continue
 
             any_day_clicked = True
-            times = page.locator("input[type=checkbox]:not([disabled]):not(:checked)")
-            try:
-                times.first.wait_for(state="visible", timeout=1200)
-            except Exception:
-                pass
+            slots = page.locator("input[type=checkbox]:not([disabled])")
+            if slots.count() == 0:
+                try:
+                    slots.first.wait_for(state="visible", timeout=350)
+                except Exception:
+                    pass
 
-            if times.count() > 0:
+            if ensure_time_slot_checked(page):
                 print(f"Found free time slot on date #{day_idx + 1} at month offset +{month_offset}")
                 broadcast_dates_open()
-                first_time = times.first
-                first_time.check()
-                if not first_time.is_checked():
-                    first_time.click()
                 return
 
         if month_offset < max_forward_months:
@@ -635,7 +813,7 @@ def pick_first_slot(page, max_forward_months=2):
                 nxt = page.locator(ns)
                 if nxt.count() > 0 and nxt.first.is_visible():
                     nxt.first.click()
-                    page.wait_for_timeout(120)
+                    page.wait_for_timeout(100)
                     clicked_next = True
                     break
             if not clicked_next:
@@ -650,34 +828,47 @@ def pick_first_slot(page, max_forward_months=2):
 
 def wait_for_dates_on_page3(page, deadline=None):
     """
-    All-active 150ms AJAX calendar poll with generation-guarded background hybrid CAPTCHA pre-solving.
-    Every profile stays armed on Page 3 so when a slot drops, submission fires in ~120ms.
+    All-active 150ms Page 3 calendar loop with generation-guarded background hybrid CAPTCHA pre-solving.
+    Uses Uuenda keep-alive every 45s instead of page.reload() so the POST wizard is never reset to Page 1.
     """
     set_telemetry(stage="PAGE_3_POLLING", captcha_armed=False)
     last_page3_notice = 0.0
-    pre_solved = {"code": None, "id": None, "source": None, "src": None, "solving": False, "gen": 0}
+    pre_solved = {"code": None, "id": None, "source": None, "solving": False, "gen": 0}
     pre_lock = threading.Lock()
+
+    # Passive diagnostic: log first 5 XHR/fetch URLs on Page 3 to confirm if calendar paging hits the server
+    xhr_logged = [0]
+
+    def _log_page3_xhr(resp):
+        if xhr_logged[0] < 5 and resp.request.resource_type in ("xhr", "fetch"):
+            xhr_logged[0] += 1
+            print(f"[PAGE3_XHR #{xhr_logged[0]}] {resp.request.method} {resp.status} {resp.url}")
+
+    page.on("response", _log_page3_xhr)
 
     def start_presolve():
         try:
-            img_el = captcha_image(page)
-            src = img_el.get_attribute("src") or ""
             with pre_lock:
-                if pre_solved["solving"] or (pre_solved["code"] and pre_solved["src"] == src):
+                if pre_solved["solving"] or pre_solved["code"]:
                     return
                 pre_solved["solving"] = True
                 my_gen = pre_solved["gen"]
+            img_el = captcha_image(page)
             png_bytes = img_el.screenshot()
 
             def _worker():
                 try:
-                    code, cid, source = solve_captcha_bytes_hybrid(png_bytes, "page3_presolve", attempt=1)
+                    code, cid, source = solve_captcha_bytes_hybrid(
+                        png_bytes,
+                        "page3_presolve",
+                        attempt=1,
+                        conf_threshold=LOCAL_CONF_THRESHOLD,
+                    )
                     with pre_lock:
-                        if pre_solved["gen"] == my_gen and len(code) >= 3:
+                        if pre_solved["gen"] == my_gen and len(code) == 6:
                             pre_solved["code"] = code
                             pre_solved["id"] = cid
                             pre_solved["source"] = source
-                            pre_solved["src"] = src
                             set_telemetry(captcha_armed=True)
                 except Exception as exc:
                     print(f"Pre-solve error: {exc}")
@@ -687,105 +878,104 @@ def wait_for_dates_on_page3(page, deadline=None):
 
             threading.Thread(target=_worker, daemon=True).start()
         except Exception:
+            with pre_lock:
+                pre_solved["solving"] = False
+
+    last_keepalive = time.monotonic()
+
+    try:
+        while True:
+            cycle_t0 = time.monotonic()
+            ensure_profile_running()
+            check_waf_page(page)
+
+            if not is_page3_ready(page):
+                body_snippet = " ".join(page.inner_text("body").split())[:220]
+                print(f"Not on Page 3 (URL={page.url}): '{body_snippet}'")
+                set_telemetry(stage="SESSION_EXPIRED", captcha_armed=False)
+                raise SessionExpired(
+                    "Session expired or redirected away from Page 3; returning to monitor to re-authenticate."
+                )
+
+            fill_page3_note(page)
+
+            try:
+                pick_first_slot(page, max_forward_months=2)
+                with pre_lock:
+                    if pre_solved["code"]:
+                        armed = {
+                            "code": pre_solved["code"],
+                            "id": pre_solved["id"],
+                            "source": pre_solved["source"] or "2CAPTCHA",
+                        }
+                        pre_solved["gen"] += 1
+                        pre_solved["code"] = None
+                        pre_solved["id"] = None
+                        pre_solved["source"] = None
+                        set_telemetry(stage="PAGE_3_SUBMITTING", captcha_armed=False)
+                        return armed
+                set_telemetry(stage="PAGE_3_SUBMITTING", captcha_armed=False)
+                return None
+            except NoDatesAvailable as no_dates:
+                if deadline is not None and time.time() >= deadline:
+                    raise NoDatesAvailable(
+                        f"{no_dates} Workflow window ended; the next run will check again."
+                    ) from no_dates
+
+                start_presolve()
+
+                stamp = time.strftime("%H:%M:%S")
+                if time.time() - last_page3_notice > REALERT:
+                    update_backend_status_async(
+                        "RUNNING",
+                        event_type="NO_DATES_YET",
+                        message=f"{no_dates} Polling Page 3 at max speed with pre-solved CAPTCHA armed.",
+                    )
+                    notify(
+                        f"Estonia {CITY}: {no_dates} "
+                        "Polling Page 3 at max speed with pre-solved CAPTCHA armed."
+                    )
+                    last_page3_notice = time.time()
+
+                # Keep-alive every 45s via Uuenda (page.reload() resets the POST wizard back to Page 1)
+                if time.monotonic() - last_keepalive >= 45.0:
+                    print(f"[{stamp}] Keep-alive Page 3 CAPTCHA refresh...")
+                    with pre_lock:
+                        pre_solved["gen"] += 1
+                        pre_solved["code"] = None
+                        pre_solved["id"] = None
+                        pre_solved["source"] = None
+                    set_telemetry(captcha_armed=False)
+                    refresh_captcha_fast(page)
+                    last_keepalive = time.monotonic()
+                else:
+                    prev_btn = page.locator(
+                        ".flatpickr-prev-month:not(.flatpickr-disabled), "
+                        ".ui-datepicker-prev:not(.ui-state-disabled)"
+                    )
+                    for _ in range(2):
+                        if prev_btn.count() > 0 and prev_btn.first.is_visible():
+                            prev_btn.first.click()
+                            page.wait_for_timeout(60)
+                    page.wait_for_timeout(150)
+
+                cycle_ms = int((time.monotonic() - cycle_t0) * 1000)
+                set_telemetry(poll_ms=cycle_ms)
+    finally:
+        try:
+            page.remove_listener("response", _log_page3_xhr)
+        except Exception:
             pass
 
-    last_full_reload = time.monotonic()
 
-    while True:
-        cycle_t0 = time.monotonic()
-        ensure_profile_running()
-
-        if not is_page3_ready(page):
-            body_snippet = " ".join(page.inner_text("body").split())[:220]
-            print(f"Not on Page 3 (URL={page.url}): '{body_snippet}'")
-            set_telemetry(stage="SESSION_EXPIRED", captcha_armed=False)
-            raise SessionExpired(
-                "Session expired or redirected away from Page 3; returning to monitor to re-authenticate."
-            )
-
-        fill_page3_note(page)
-
-        try:
-            pick_first_slot(page, max_forward_months=2)
-            with pre_lock:
-                if pre_solved["code"]:
-                    armed = {
-                        "code": pre_solved["code"],
-                        "id": pre_solved["id"],
-                        "source": pre_solved["source"] or "2CAPTCHA",
-                    }
-                    # Clear consumed pre-solve so it cannot be reused on a later re-entry
-                    pre_solved["gen"] += 1
-                    pre_solved["code"] = None
-                    pre_solved["id"] = None
-                    pre_solved["source"] = None
-                    pre_solved["src"] = None
-                    set_telemetry(stage="PAGE_3_SUBMITTING", captcha_armed=False)
-                    return armed
-            set_telemetry(stage="PAGE_3_SUBMITTING", captcha_armed=False)
-            return None
-        except NoDatesAvailable as no_dates:
-            if deadline is not None and time.time() >= deadline:
-                raise NoDatesAvailable(
-                    f"{no_dates} Workflow window ended; the next run will check again."
-                ) from no_dates
-
-            start_presolve()
-
-            stamp = time.strftime("%H:%M:%S")
-            if time.time() - last_page3_notice > REALERT:
-                update_backend_status(
-                    "RUNNING",
-                    event_type="NO_DATES_YET",
-                    message=(
-                        f"{no_dates} Polling Page 3 at max speed with pre-solved CAPTCHA armed."
-                    ),
-                )
-                notify(
-                    f"Estonia {CITY}: {no_dates} "
-                    "Polling Page 3 at max speed with pre-solved CAPTCHA armed."
-                )
-                last_page3_notice = time.time()
-
-            # Keep-alive every 45s via Uuenda (page.reload() resets the POST wizard back to Page 1)
-            if time.monotonic() - last_full_reload >= 45.0:
-                print(f"[{stamp}] Keep-alive Page 3 CAPTCHA refresh...")
-                with pre_lock:
-                    pre_solved["gen"] += 1
-                    pre_solved["code"] = None
-                    pre_solved["id"] = None
-                    pre_solved["source"] = None
-                    pre_solved["src"] = None
-                set_telemetry(captcha_armed=False)
-                refresh_captcha_fast(page)
-                last_full_reload = time.monotonic()
-            else:
-                prev_btn = page.locator(".flatpickr-prev-month:not(.flatpickr-disabled), .ui-datepicker-prev:not(.ui-state-disabled)")
-                for _ in range(2):
-                    if prev_btn.count() > 0 and prev_btn.first.is_visible():
-                        prev_btn.first.click()
-                        page.wait_for_timeout(60)
-                page.wait_for_timeout(150)
-
-            cycle_ms = int((time.monotonic() - cycle_t0) * 1000)
-            set_telemetry(poll_ms=cycle_ms)
-
-def ensure_service_selected(page, service_label):
-    """Selects the service only if not already selected, waiting for any XHR update to settle."""
-    sel = page.locator("#broneering_toiming")
-    if sel.count() == 0:
-        return
-    try:
-        current_text = sel.evaluate("el => el.options[el.selectedIndex]?.text?.trim() || ''")
-        if current_text == service_label:
-            return
-        try:
-            with page.expect_response(lambda r: "broneering" in r.url and r.status == 200, timeout=1500):
-                sel.select_option(label=service_label, timeout=3000)
-        except Exception:
-            sel.select_option(label=service_label, timeout=3000)
-    except Exception:
-        pass            
+def is_booking_confirmed(page, body_text: str) -> bool:
+    """Strict confirmation check based on actual Estonian MFA confirmation page markers."""
+    if any(
+        marker in body_text
+        for marker in ("booked time", "broneeritud aeg", "add new booking", "lisa uus broneering")
+    ):
+        return True
+    return False
 
 
 def autofill_flow(page, service_label, deadline=None):
@@ -811,21 +1001,22 @@ def autofill_flow(page, service_label, deadline=None):
             page,
             f"page1_attempt_{attempt}",
             attempt=attempt,
-            settle_ms=150 if attempt == 1 else 100,
+            settle_ms=120 if attempt == 1 else 80,
+            conf_threshold=LOCAL_CONF_THRESHOLD,
         )
         if not captcha_text:
-            update_backend_status(
+            update_backend_status_async(
                 "RUNNING",
                 event_type="CAPTCHA_RETRY",
                 message=f"Page 1 CAPTCHA solver retry ({attempt}/3).",
             )
             continue
 
-        click_next(page, "next page", wait_ms=150)
+        click_next(page, "next page", wait_ms=120)
 
         is_page2 = (
-            page.locator("input[type='text'], input[type='email'], input[type='tel'], input:not([type])").count() >= 3
-            and page.locator("#broneering_esindus").count() == 0
+            page.locator("#broneering_esindus").count() == 0
+            and page.locator("input[type='text'], input[type='email'], input[type='tel'], input:not([type])").count() >= 3
         )
         if is_page2:
             if captcha_id:
@@ -850,17 +1041,17 @@ def autofill_flow(page, service_label, deadline=None):
 
     if not success:
         notify("Auto-fill failed: Page 1 CAPTCHA rejected after 3 attempts.")
-        update_backend_status(
+        update_backend_status_async(
             "RUNNING",
             event_type="ERROR",
             message="Page 1 CAPTCHA was rejected after 3 attempts.",
         )
         return False
 
-    # Page 2 -> Instant ~15ms JS population -> Immediate Next
+    # Page 2 -> Instant ~15ms label-matched JS population -> Immediate Next
     set_telemetry(stage="PAGE_2_FILL", captcha_armed=False)
     fill_page2_instant(page, PROFILE)
-    click_next(page, "next page", wait_ms=150)
+    click_next(page, "next page", wait_ms=120)
 
     # Catch Page 2 validation errors explicitly instead of looping as SessionExpired
     if not is_page3_ready(page):
@@ -876,7 +1067,7 @@ def autofill_flow(page, service_label, deadline=None):
             f"Redirected away after Page 2 submit (not on Page 3): {body_snippet}"
         )
 
-    # Page 3: All profiles sit pre-armed here -> Instant sub-second submit (Page 3 screenshots preserved)
+    # Page 3: All profiles sit pre-armed here -> Instant sub-second submit
     presolved_captcha = wait_for_dates_on_page3(page, deadline)
     fill_page3_note(page)
 
@@ -884,6 +1075,12 @@ def autofill_flow(page, service_label, deadline=None):
     final_source = "LOCAL"
     for attempt in range(1, 4):
         print(f"Final CAPTCHA attempt {attempt}/3")
+        if attempt > 1:
+            # Ensure note and time slot are still populated if a rejected submit cleared them
+            fill_page3_note(page)
+            if not ensure_time_slot_checked(page):
+                pick_first_slot(page, max_forward_months=2)
+
         if attempt == 1 and presolved_captcha and presolved_captcha.get("code"):
             captcha_text = presolved_captcha["code"]
             captcha_id = presolved_captcha["id"]
@@ -896,17 +1093,19 @@ def autofill_flow(page, service_label, deadline=None):
                 f"final_attempt_{attempt}",
                 attempt=attempt,
                 settle_ms=80,
+                conf_threshold=FINAL_CONF_THRESHOLD,
             )
             if not captcha_text:
                 continue
 
         # Fire click FIRST, capture screenshot while POST is in flight, and wait for the real POST response
         book_btn = page.get_by_role("button", name=re.compile("book the appointment", re.I)).first
+        post_resp = None
         try:
             with page.expect_response(
                 lambda r: r.request.method == "POST" and "broneering.mfa.ee" in r.url,
                 timeout=15000,
-            ):
+            ) as resp_info:
                 book_btn.click(no_wait_after=True)
                 try:
                     send_photo(
@@ -916,20 +1115,23 @@ def autofill_flow(page, service_label, deadline=None):
                     )
                 except Exception:
                     pass
+            post_resp = resp_info.value
         except Exception:
             pass
+
         page.wait_for_load_state("domcontentloaded")
-        page.wait_for_timeout(300)
+        check_waf_page(page, post_resp)
+        page.wait_for_timeout(250)
 
         body_text = page.inner_text("body").lower()
-        has_confirmation = any(w in body_text for w in ("booked", "confirmation", "success"))
+        has_confirmation = is_booking_confirmed(page, body_text)
         page1_visible = (
             page.locator("#broneering_esindus").count() > 0
             and page.locator("#broneering_esindus").first.is_visible()
         )
         slot_taken = any(
             w in body_text
-            for w in ("selected choice is invalid", "kohustuslik", "no longer available")
+            for w in ("selected choice is invalid", "no longer available", "already booked", "pole enam saadaval")
         )
 
         if has_confirmation:
@@ -943,12 +1145,11 @@ def autofill_flow(page, service_label, deadline=None):
             break
         elif page1_visible:
             set_telemetry(stage="SESSION_EXPIRED", captcha_armed=False)
-
             raise SessionExpired(
                 "Session expired during final submission (redirected to Page 1 without confirmation); re-authenticating."
             )
         elif slot_taken:
-            update_backend_status(
+            update_backend_status_async(
                 "RUNNING",
                 event_type="SLOT_TAKEN",
                 message="Time slot was taken by another applicant during final submission.",
@@ -961,11 +1162,14 @@ def autofill_flow(page, service_label, deadline=None):
                 if not first_rem.is_checked():
                     first_rem.click()
                 continue
-            send_photo(
-                page.screenshot(full_page=False),
-                "Time slot was taken by another applicant during final submission; resuming search.",
-                stage="slot_taken",
-            )
+            try:
+                send_photo(
+                    page.screenshot(full_page=False),
+                    "Time slot was taken by another applicant during final submission; resuming search.",
+                    stage="slot_taken",
+                )
+            except Exception:
+                pass
             raise NoDatesAvailable(
                 "Time slot was taken by another applicant during final submission."
             )
@@ -975,15 +1179,18 @@ def autofill_flow(page, service_label, deadline=None):
                     solver.report(captcha_id, False)
                 except Exception:
                     pass
-            send_photo(
-                page.screenshot(full_page=False),
-                f"Final CAPTCHA ({source}) rejected / submission failed (attempt {attempt}/3). Retrying.",
-                stage="final_retry",
-            )
+            try:
+                send_photo(
+                    page.screenshot(full_page=False),
+                    f"Final CAPTCHA ({source}) rejected / submission failed (attempt {attempt}/3). Retrying.",
+                    stage="final_retry",
+                )
+            except Exception:
+                pass
 
     if not success_final:
         notify("Auto-fill failed: Final booking CAPTCHA rejected after 3 attempts.")
-        update_backend_status(
+        update_backend_status_async(
             "RUNNING",
             event_type="ERROR",
             message="Final booking CAPTCHA was rejected after 3 attempts.",
@@ -998,7 +1205,7 @@ def autofill_flow(page, service_label, deadline=None):
         blocking=True,
     )
     body = page.inner_text("body")[:600].replace("\n", " ")
-    notify(f"Booking submitted automatically via {final_source}! Page says: {body}")
+    notify(f"Booking submitted automatically via {final_source}! Page says: {body}", blocking=True)
     return True
 
 
@@ -1009,10 +1216,7 @@ def load_page(page):
         try:
             ensure_profile_running()
             resp = page.goto(URL, wait_until="domcontentloaded", timeout=40000)
-            title = (page.title() or "").strip()
-            if "request rejected" in title.lower():
-                snippet = " ".join(page.inner_text("body").split())[:180]
-                raise WafBlocked(f"F5 WAF rejected request (HTTP {resp.status if resp else '?'}): {snippet}")
+            check_waf_page(page, resp)
             page.wait_for_selector("#broneering_esindus", timeout=30000)
             return True
         except (MonitoringStopped, WafBlocked, requests.RequestException):
@@ -1027,12 +1231,12 @@ def load_page(page):
             print(f"Load attempt {attempt + 1} failed (HTTP {status} | title='{title}'): {e}")
             if snippet and attempt == 0:
                 print(f"Page body snippet: '{snippet}'")
-            page.wait_for_timeout(2000)
+            page.wait_for_timeout(1500)
     return False
 
 
 def main():
-    global DATES_OPEN, LAST_PROFILE_CHECK, ROLE, BACKEND_FAIL_COUNT
+    global LAST_PROFILE_CHECK, BACKEND_FAIL_COUNT
 
     # Startup retry loop so Render free-tier cold starts (~50s) or brief DB hiccups don't kill the job
     profile_running = False
@@ -1046,24 +1250,23 @@ def main():
             if startup_attempt >= MAX_BACKEND_FAILS:
                 notify(
                     f"Estonia {CITY} (Profile {PROFILE_ID}): "
-                    f"Runner stopped because backend was unreachable on startup: {exc}"
+                    f"Runner stopped because backend was unreachable on startup: {exc}",
+                    blocking=True,
                 )
-                with open(f"{FLAG_DIR}/stopped.flag", "w", encoding="utf-8") as flag:
-                    flag.write("backend unavailable")
+                _write_flag("stopped.flag", "backend unavailable")
                 raise
             time.sleep(12)
 
     if not profile_running:
         print(f"Profile {PROFILE_ID} is not RUNNING; stopping runner.")
-        with open(f"{FLAG_DIR}/stopped.flag", "w", encoding="utf-8") as flag:
-            flag.write("profile stopped")
+        _write_flag("stopped.flag", "profile stopped")
         return
+
     LAST_PROFILE_CHECK = time.monotonic()
     try:
         update_backend_status("RUNNING")
     except MonitoringStopped:
-        with open(f"{FLAG_DIR}/stopped.flag", "w", encoding="utf-8") as flag:
-            flag.write("profile stopped")
+        _write_flag("stopped.flag", "profile stopped")
         return
 
     live_log_stop = threading.Event()
@@ -1075,7 +1278,7 @@ def main():
     live_log_thread.start()
 
     if TEST_MODE:
-        notify("TEST: the bot can post here.")
+        notify("TEST: the bot can post here.", blocking=True)
 
     stagger = profile_stagger_seconds()
     if stagger > 0 and not TEST_MODE:
@@ -1084,7 +1287,7 @@ def main():
 
     start = time.time()
     last_no_dates_notice = 0.0
-    last_key, load_fails, waf_fails, booked = None, 0, 0, False
+    load_fails, waf_fails, booked = 0, 0, False
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -1102,17 +1305,17 @@ def main():
                     load_fails += 1
                     print("site did not load, fail count", load_fails)
                     if load_fails == 1:
-                        update_backend_status(
+                        update_backend_status_async(
                             "RUNNING",
                             event_type="ERROR",
                             message="Appointment site did not load after three attempts.",
                         )
                     if load_fails >= 5:
-                        print("5 consecutive load failures (likely IP block/rate-limit); exiting to self-chain on a fresh IP...")
+                        print("5 consecutive load failures; exiting to self-chain on a fresh IP...")
                         update_backend_status(
                             "RUNNING",
                             event_type="ERROR",
-                            message="Site blocked or unreachable on this runner IP; rotating to a fresh runner.",
+                            message="Site unreachable on this runner IP; rotating to a fresh runner.",
                         )
                         break
                     try:
@@ -1133,73 +1336,86 @@ def main():
                     print(f"[{stamp}] {CITY} services:", services)
 
                     if TEST_MODE:
-                        notify(f"TEST: {CITY} services right now: {services or 'none'}")
-                    elif services:
-                        last_key = tuple(sorted(services))
-
-                        if AUTOFILL:
-                            match = next((s for s in services
-                                          if SERVICE_MATCH.lower() in s.lower()), None)
-                            if match:
-                                try:
-                                    if autofill_flow(
-                                        page,
-                                        match,
-                                        deadline=start + max(LOOP_SECONDS, 0),
-                                    ):
-                                        booked = True
-                                        with open(f"{FLAG_DIR}/booked.flag", "w", encoding="utf-8") as flag:
-                                            flag.write("1")
-                                        update_backend_status("BOOKED")
-                                    else:
-                                        notify("Auto-fill stopped (CAPTCHA failed). Continuing to monitor...")
-                                except SessionExpired as se:
-                                    print(f"[{time.strftime('%H:%M:%S')}] {se}")
-                                    update_backend_status(
+                        notify(f"TEST: {CITY} services right now: {services or 'none'}", blocking=True)
+                    elif services and AUTOFILL:
+                        match = next(
+                            (s for s in services if SERVICE_MATCH.lower() in s.lower()),
+                            None,
+                        )
+                        if match:
+                            try:
+                                if autofill_flow(
+                                    page,
+                                    match,
+                                    deadline=start + max(LOOP_SECONDS, 0),
+                                ):
+                                    booked = True
+                                    _write_flag("booked.flag", "1")
+                                    update_backend_status("BOOKED")
+                                else:
+                                    notify("Auto-fill stopped (CAPTCHA failed). Continuing to monitor...")
+                            except WafBlocked:
+                                raise
+                            except SessionExpired as se:
+                                print(f"[{time.strftime('%H:%M:%S')}] {se}")
+                                update_backend_status_async(
+                                    "RUNNING",
+                                    event_type="SESSION_EXPIRED",
+                                    message=str(se),
+                                )
+                            except NoDatesAvailable as nda:
+                                print(f"[{time.strftime('%H:%M:%S')}] {nda} Continuing continuous loop...")
+                                if time.time() - last_no_dates_notice > REALERT:
+                                    update_backend_status_async(
                                         "RUNNING",
-                                        event_type="SESSION_EXPIRED",
-                                        message=str(se),
+                                        event_type="NO_DATES_YET",
+                                        message=f"{nda} Bot remains RUNNING and checking continuously.",
                                     )
-                                except NoDatesAvailable as nda:
-                                    print(f"[{time.strftime('%H:%M:%S')}] {nda} Continuing continuous loop...")
-                                    if time.time() - last_no_dates_notice > REALERT:
-                                        update_backend_status(
-                                            "RUNNING",
-                                            event_type="NO_DATES_YET",
-                                            message=f"{nda} Bot remains RUNNING and checking continuously.",
-                                        )
-                                        notify(f"Estonia {CITY}: {nda} Continuing continuous monitoring...")
-                                        last_no_dates_notice = time.time()
-                                except MonitoringStopped:
-                                    raise
-                                except requests.RequestException:
-                                    raise
-                                except Exception as e:
-                                    set_telemetry(stage="ERROR", captcha_armed=False)
-                                    update_backend_status(
-                                        "ERROR",
-                                        error_message=str(e),
-                                        event_type="ERROR",
-                                        message=f"Automation error: {e}",
-                                    )
-                                    LAST_PROFILE_CHECK = 0.0
+                                    notify(f"Estonia {CITY}: {nda} Continuing continuous monitoring...")
+                                    last_no_dates_notice = time.time()
+                            except MonitoringStopped:
+                                raise
+                            except Exception as e:
+                                set_telemetry(stage="ERROR", captcha_armed=False)
+                                update_backend_status(
+                                    "ERROR",
+                                    error_message=str(e),
+                                    event_type="ERROR",
+                                    message=f"Automation error: {e}",
+                                )
+                                LAST_PROFILE_CHECK = 0.0
+                                try:
                                     send_photo(
                                         page.screenshot(full_page=True),
                                         f"Auto-fill error: {e}",
                                         stage="error",
+                                        blocking=True,
                                     )
-                                    notify(f"Auto-fill error: {e}\nBook manually: {URL}")
-                    else:
-                        last_key = None
+                                except Exception:
+                                    pass
+                                notify(f"Auto-fill error: {e}\nBook manually: {URL}", blocking=True)
+                                _write_flag("stopped.flag", f"error: {e}")
+                                break
             except WafBlocked as wb:
                 waf_fails += 1
-                print(f"[{time.strftime('%H:%M:%S')}] {wb} (waf_fails={waf_fails})")
+                print(f"[{time.strftime('%H:%M:%S')}] {wb} (waf_fails={waf_fails}, rotation={WAF_ROTATIONS}/{MAX_WAF_ROTATIONS})")
                 if waf_fails >= 2:
-                    print("F5 WAF rejected this runner IP twice; exiting immediately to self-chain on a fresh IP...")
+                    if WAF_ROTATIONS + 1 >= MAX_WAF_ROTATIONS:
+                        msg = (
+                            f"F5 WAF blocked {MAX_WAF_ROTATIONS} consecutive runner IPs for {PROFILE_ID}. "
+                            "GitHub Actions Azure IPs are likely blocked—configure PROXY_URL."
+                        )
+                        print(msg)
+                        update_backend_status("ERROR", error_message=msg, event_type="ERROR", message=msg)
+                        notify(msg, blocking=True)
+                        _write_flag("stopped.flag", "waf blocked all rotations")
+                        break
+                    print("F5 WAF rejected this runner IP twice; rotating immediately to a fresh runner...")
+                    _write_flag("waf_rotate.flag", "1")
                     update_backend_status(
                         "RUNNING",
                         event_type="ERROR",
-                        message="F5 WAF rejected this runner IP; rotating to a fresh runner.",
+                        message=f"F5 WAF rejected runner IP ({WAF_ROTATIONS + 1}/{MAX_WAF_ROTATIONS}); rotating.",
                     )
                     break
                 try:
@@ -1211,20 +1427,10 @@ def main():
                 continue
             except MonitoringStopped as e:
                 print(e)
-                with open(f"{FLAG_DIR}/stopped.flag", "w", encoding="utf-8") as flag:
-                    flag.write("profile stopped")
+                _write_flag("stopped.flag", "profile stopped")
                 break
-            except requests.RequestException as e:
-                print(f"Backend API unavailable after {MAX_BACKEND_FAILS} consecutive attempts: {e}")
-                notify(
-                    f"Estonia {CITY} (Profile {PROFILE_ID}): "
-                    f"Stopped after {MAX_BACKEND_FAILS} consecutive backend errors: {e}"
-                )
-                with open(f"{FLAG_DIR}/stopped.flag", "w", encoding="utf-8") as flag:
-                    flag.write("backend unavailable")
-                sys.exit(1)
             except Exception as e:
-                print("Check error:", e)
+                print(f"[{time.strftime('%H:%M:%S')}] Check error:", e)
 
             if booked or TEST_MODE or LOOP_SECONDS <= 0:
                 break
@@ -1232,8 +1438,12 @@ def main():
                 break
             time.sleep(max(0.5, INTERVAL - (time.time() - t0)))
 
+        # Single shared 15s deadline for background uploads instead of 15s * N
+        join_deadline = time.monotonic() + 15.0
         for t in upload_threads:
-            t.join(timeout=15)
+            remaining = join_deadline - time.monotonic()
+            if remaining > 0:
+                t.join(timeout=remaining)
         try:
             page.close()
             context.close()
@@ -1243,9 +1453,6 @@ def main():
 
     live_log_stop.set()
     live_log_thread.join(timeout=2)
-
-    if telegram_failed:
-        sys.exit(1)
 
 
 if __name__ == "__main__":

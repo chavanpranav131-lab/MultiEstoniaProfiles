@@ -10,6 +10,9 @@ on:
       test:
         description: "Send test message only (1 = yes)"
         default: "0"
+      waf_rotations:
+        description: "Internal consecutive WAF rotation counter"
+        default: "0"
 
 concurrency:
   group: check-slots-${{ github.event.inputs.profile_id }}
@@ -29,13 +32,30 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "runner-requirements.txt"
 
       - name: Install Python dependencies
-        run: |
-          pip uninstall -y twocaptcha TwoCaptcha || true
-          pip install --no-cache-dir --force-reinstall -r runner-requirements.txt
+        run: pip install -r runner-requirements.txt
 
-      - run: playwright install --with-deps chromium
+      - name: Detect Playwright version
+        id: pw
+        run: echo "version=$(python -c 'import importlib.metadata; print(importlib.metadata.version(\"playwright\"))')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browsers
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.pw.outputs.version }}
+
+      - name: Install Playwright Chromium
+        run: |
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
+            playwright install --with-deps chromium
+          else
+            playwright install-deps chromium
+          fi
 
       - name: Monitor loop
         run: python -u check.py
@@ -45,11 +65,13 @@ jobs:
           TWOCAPTCHA_API_KEY: ${{ secrets.TWOCAPTCHA_API_KEY }}
           BACKEND_URL: ${{ secrets.BACKEND_URL }}
           API_SECRET: ${{ secrets.API_SECRET }}
+          PROXY_URL: ${{ secrets.PROXY_URL }}
           PROFILE_ID: ${{ github.event.inputs.profile_id }}
           TEST_MODE: ${{ github.event.inputs.test }}
+          WAF_ROTATIONS: ${{ github.event.inputs.waf_rotations }}
           AUTOFILL: "1"
           LOOP_SECONDS: "19800"
-          INTERVAL_SECONDS: "2"
+          INTERVAL_SECONDS: "1.5"
           REALERT_SECONDS: "900"
 
       - name: Start next run (self-chain)
@@ -57,6 +79,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PROFILE_ID: ${{ github.event.inputs.profile_id }}
+          WAF_ROTATIONS: ${{ github.event.inputs.waf_rotations }}
         run: |
-          sleep 20
-          gh workflow run check.yml --repo "${{ github.repository }}" --ref "${{ github.ref_name }}" -f "profile_id=$PROFILE_ID"
+          NEXT_WAF=0
+          if [ -f debug/waf_rotate.flag ]; then
+            NEXT_WAF=$((WAF_ROTATIONS + 1))
+          fi
+          gh workflow run check.yml \
+            --repo "${{ github.repository }}" \
+            --ref "${{ github.ref_name }}" \
+            -f "profile_id=$PROFILE_ID" \
+            -f "waf_rotations=$NEXT_WAF"

@@ -468,9 +468,8 @@ def readiness_for(profile: Profile) -> dict:
         ("name", "Applicant name", bool(profile.first_name.strip() and profile.surname.strip()),
          "Both first name and surname are required."),
         ("date_of_birth", "Date of birth", False, "Enter a valid date in DD.MM.YYYY format."),
-        ("phone", "Phone number", bool(re.fullmatch(r"\+?[0-9 ()-]{7,30}", phone)) and
-         sum(character.isdigit() for character in phone) >= 7,
-         "Enter a phone number with at least seven digits."),
+        ("phone", "Phone number", bool(re.fullmatch(r"\+[0-9]{7,20}", phone)),
+         "Must start with '+' followed by 7-20 digits with no spaces (e.g. +919876543210)."),
         ("email", "Email address", parseaddr(profile.email.strip())[1] == profile.email.strip() and
          bool(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", profile.email.strip())),
          "Enter a valid email address."),
@@ -482,15 +481,15 @@ def readiness_for(profile: Profile) -> dict:
          "The note must not exceed 250 characters."),
     ]
     try:
-        datetime.strptime(profile.dob, "%d.%m.%Y")
-        dob_valid = True
+        parsed_dob = datetime.strptime(profile.dob, "%d.%m.%Y").date()
+        dob_valid = parsed_dob <= datetime.utcnow().date()
     except (TypeError, ValueError):
         dob_valid = False
     checks[1] = (
         "date_of_birth",
         "Date of birth",
         dob_valid,
-        "Date is valid." if dob_valid else "Enter a valid date in DD.MM.YYYY format.",
+        "Date is valid." if dob_valid else "Enter a valid past date in DD.MM.YYYY format.",
     )
     serialized = [
         {"key": key, "label": label, "passed": passed,
