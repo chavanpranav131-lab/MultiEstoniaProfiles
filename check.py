@@ -70,6 +70,7 @@ WAF_ROTATIONS = int(os.environ.get("WAF_ROTATIONS", "0") or "0")
 MAX_WAF_ROTATIONS = int(os.environ.get("MAX_WAF_ROTATIONS", "4"))
 ACTIVE_RUN_ID = os.environ.get("GITHUB_RUN_ID")
 URL = "https://broneering.mfa.ee/en/"
+DEFAULT_CAPTCHA_CHARS = set("23456789abcdefhjkmnprstuvwxyz")
 API = f"https://api.telegram.org/bot{TOKEN}"
 
 
@@ -714,17 +715,34 @@ def solve_captcha_hybrid(
                     code, cid = solve_captcha_bytes_with_2captcha(png_bytes, stage)
                     source = "2CAPTCHA"
 
-                if len(code) == 6:
-                    captcha_input(page).fill(code)
-                    return code, cid, source
-                print(f"[{stage}] Discarding invalid {source} CAPTCHA length ({len(code)}): '{code}'")
-                if cid:
-                    try:
-                        solver.report(cid, False)
-                    except Exception:
-                        pass
-                refresh_captcha_fast(page)
-                return None, None, "NONE"
+                if len(code) != 6:
+                    print(f"[{stage}] Discarding invalid {source} CAPTCHA length ({len(code)}): '{code}'")
+                    if cid:
+                        try:
+                            solver.report(cid, False)
+                        except Exception:
+                            pass
+                    refresh_captcha_fast(page)
+                    return None, None, "NONE"
+
+                valid_chars = set(local_solver.chars) if local_solver is not None else DEFAULT_CAPTCHA_CHARS
+                bad_chars = sorted(set(code) - valid_chars)
+                if bad_chars:
+                    if attempt < 3:
+                        # Soft-guard: refresh once so ONNX can try a fresh image instead of submitting likely misread chars
+                        print(
+                            f"[{stage}] {source} returned out-of-charset char(s) {bad_chars} in '{code}'; "
+                            "refreshing once (will accept on attempt 3 if portal changed alphabet)."
+                        )
+                        refresh_captcha_fast(page)
+                        return None, None, "NONE"
+                    print(
+                        f"[{stage}] [CAPTCHA_ALERT] {source} returned out-of-charset char(s) {bad_chars} in '{code}' "
+                        "on final attempt 3; submitting anyway. If this passes, update charset.json and retrain ONNX."
+                    )
+
+                captcha_input(page).fill(code)
+                return code, cid, source
 
             print(f"[{stage}] Blank CAPTCHA screenshot #{capture_try + 1}; waiting 150ms...")
             if capture_try == 1:
@@ -875,6 +893,7 @@ def pick_first_slot(page, max_forward_months=2, use_offset=True):
                     [day_selectors, day_idx],
                 )
 
+            src_before_day = _captcha_src(page)
             clicked = False
             xhr_ok = False
             try:
@@ -897,22 +916,42 @@ def pick_first_slot(page, max_forward_months=2, use_offset=True):
                 continue
 
             any_day_clicked = True
-            if ensure_time_slot_checked(page, use_offset=use_offset):
-                print(f"Found free time slot on date #{day_idx + 1} at month offset +{month_offset}")
-                return
-
-            # Only wait briefly for late DOM render if no XHR was observed
-            if not xhr_ok:
+            slot_found = ensure_time_slot_checked(page, use_offset=use_offset)
+            if not slot_found and not xhr_ok:
                 try:
                     page.locator("input[type=checkbox]:not([disabled]):visible").first.wait_for(
                         state="visible",
                         timeout=200,
                     )
-                    if ensure_time_slot_checked(page, use_offset=use_offset):
-                        print(f"Found free time slot on date #{day_idx + 1} at month offset +{month_offset}")
-                        return
+                    slot_found = ensure_time_slot_checked(page, use_offset=use_offset)
                 except Exception:
                     pass
+
+            if slot_found:
+                print(f"Found free time slot on date #{day_idx + 1} at month offset +{month_offset}")
+                if src_before_day:
+                    try:
+                        page.wait_for_function(
+                            """(prev) => {
+                                const img = document.querySelector(
+                                    "form img[src*='captcha' i], img[src*='captcha' i], form img[src^='data:image']"
+                                );
+                                if (!img) return false;
+                                const cur = img.getAttribute('src') || '';
+                                return cur !== prev && img.complete && img.naturalWidth >= 80 && img.naturalHeight >= 20;
+                            }""",
+                            arg=src_before_day,
+                            timeout=1200,
+                        )
+                    except Exception:
+                        pass
+                sig_before = _captcha_src_sig(src_before_day)
+                sig_after = _captcha_src_sig(_captcha_src(page))
+                if sig_before != sig_after:
+                    print(f"[PAGE3_CAPTCHA] Swapped after winning date click ({sig_before} -> {sig_after})")
+                else:
+                    print(f"[PAGE3_CAPTCHA] Unchanged after winning date click ({sig_after})")
+                return
 
         if month_offset < max_forward_months:
             clicked_next = False
@@ -1091,32 +1130,8 @@ def autofill_flow(page, service_label, deadline=None):
             f"Redirected away after Page 2 submit (not on Page 3): {body_snippet}"
         )
 
-    # Page 3: Pick free slot -> wait for any post-date-click CAPTCHA swap -> solve via warmed ONNX -> Submit
-    src_before_date = _captcha_src(page)
+    # Page 3: Pick free slot (also waits for winning date's CAPTCHA swap) -> solve via warmed ONNX -> Submit
     wait_for_dates_on_page3(page, deadline)
-    if src_before_date:
-        try:
-            page.wait_for_function(
-                """(prev) => {
-                    const img = document.querySelector(
-                        "form img[src*='captcha' i], img[src*='captcha' i], form img[src^='data:image']"
-                    );
-                    if (!img) return false;
-                    const cur = img.getAttribute('src') || '';
-                    return cur !== prev && img.complete && img.naturalWidth >= 80 && img.naturalHeight >= 20;
-                }""",
-                arg=src_before_date,
-                timeout=500,
-            )
-        except Exception:
-            pass
-    src_after_date = _captcha_src(page)
-    sig_before = _captcha_src_sig(src_before_date)
-    sig_after = _captcha_src_sig(src_after_date)
-    if sig_before != sig_after:
-        print(f"[PAGE3_CAPTCHA] Swapped after date click ({sig_before} -> {sig_after})")
-    else:
-        print(f"[PAGE3_CAPTCHA] Unchanged after date click ({sig_after})")
     fill_page3_note(page)
 
     success_final = False
