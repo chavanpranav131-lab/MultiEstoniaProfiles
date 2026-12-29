@@ -60,6 +60,7 @@ NOTE_TEXT = os.environ.get("NOTE_TEXT", "Long-stay visa (D-visa) application")
 LOOP_SECONDS = int(os.environ.get("LOOP_SECONDS", "19800"))
 INTERVAL = float(os.environ.get("INTERVAL_SECONDS", "1.5"))
 REALERT = int(os.environ.get("REALERT_SECONDS", "900"))
+PAGE3_EMPTY_POLL_SECONDS = float(os.environ.get("PAGE3_EMPTY_POLL_SECONDS", "20"))
 LOCAL_CONF_THRESHOLD = float(os.environ.get("LOCAL_CONF_THRESHOLD", "0.45"))
 FINAL_CONF_THRESHOLD = float(os.environ.get("FINAL_CONF_THRESHOLD", "0.70"))
 MAX_BACKEND_FAILS = int(os.environ.get("MAX_BACKEND_FAILS", "5"))
@@ -676,7 +677,7 @@ def solve_captcha_hybrid(
     return None, None, "NONE"
 
 
-def click_next(page, name_pat="next page|book the appointment", wait_ms=120):
+def click_next(page, name_pat="next page|book the appointment", wait_ms=0):
     btn = page.get_by_role("button", name=re.compile(name_pat, re.I)).first
     try:
         with page.expect_navigation(wait_until="domcontentloaded", timeout=15000):
@@ -782,27 +783,28 @@ def pick_first_slot(page, max_forward_months=2):
                 )
 
             clicked = False
+            xhr_ok = False
             try:
                 with page.expect_response(
                     lambda r: r.request.resource_type in ("xhr", "fetch") and r.status == 200,
-                    timeout=600,
+                    timeout=2000,
                 ):
                     clicked = _click_day()
-                page.wait_for_timeout(40)
+                xhr_ok = True
+                page.wait_for_timeout(30)
             except Exception:
-                # Either no XHR was triggered (static slots) or it already resolved
                 if not clicked:
                     clicked = _click_day()
-                page.wait_for_timeout(120)
+                page.wait_for_timeout(100)
 
             if not clicked:
                 continue
 
             any_day_clicked = True
-            slots = page.locator("input[type=checkbox]:not([disabled])")
+            slots = page.locator("input[type=checkbox]:not([disabled]):visible")
             if slots.count() == 0:
                 try:
-                    slots.first.wait_for(state="visible", timeout=350)
+                    slots.first.wait_for(state="visible", timeout=80 if xhr_ok else 250)
                 except Exception:
                     pass
 
@@ -832,23 +834,18 @@ def pick_first_slot(page, max_forward_months=2):
 
 def wait_for_dates_on_page3(page, deadline=None):
     """
-    All-active 150ms Page 3 calendar loop with generation-guarded background hybrid CAPTCHA pre-solving.
-    Uses Uuenda keep-alive every 45s instead of page.reload() so the POST wizard is never reset to Page 1.
+    Checks Page 3 immediately at full speed.
+    - If a free time slot exists on Pass 1, returns immediately with 0ms polling overhead.
+    - If NO dates are clickable, exits immediately so Page 1 can fetch fresh calendar HTML.
+    - If dates are clickable with 0 free slots, polls at 1.0s with pre-solved ONNX CAPTCHA
+      for up to PAGE3_EMPTY_POLL_SECONDS (default 20s) to catch cancellations without triggering F5 WAF,
+      then exits to refresh the calendar.
     """
     set_telemetry(stage="PAGE_3_POLLING", captcha_armed=False)
-    last_page3_notice = 0.0
     pre_solved = {"code": None, "id": None, "source": None, "solving": False, "gen": 0}
     pre_lock = threading.Lock()
-
-    # Passive diagnostic: log first 5 XHR/fetch URLs on Page 3 to confirm if calendar paging hits the server
-    xhr_logged = [0]
-
-    def _log_page3_xhr(resp):
-        if xhr_logged[0] < 5 and resp.request.resource_type in ("xhr", "fetch"):
-            xhr_logged[0] += 1
-            print(f"[PAGE3_XHR #{xhr_logged[0]}] {resp.request.method} {resp.status} {resp.url}")
-
-    page.on("response", _log_page3_xhr)
+    entered_at = time.monotonic()
+    logged_empty = False
 
     def start_presolve():
         try:
@@ -885,91 +882,72 @@ def wait_for_dates_on_page3(page, deadline=None):
             with pre_lock:
                 pre_solved["solving"] = False
 
-    last_keepalive = time.monotonic()
+    while True:
+        cycle_t0 = time.monotonic()
+        ensure_profile_running()
+        check_waf_page(page)
 
-    try:
-        while True:
-            cycle_t0 = time.monotonic()
-            ensure_profile_running()
-            check_waf_page(page)
+        if not is_page3_ready(page):
+            body_snippet = " ".join(page.inner_text("body").split())[:220]
+            print(f"Not on Page 3 (URL={page.url}): '{body_snippet}'")
+            set_telemetry(stage="SESSION_EXPIRED", captcha_armed=False)
+            raise SessionExpired(
+                "Session expired or redirected away from Page 3; returning to monitor to re-authenticate."
+            )
 
-            if not is_page3_ready(page):
-                body_snippet = " ".join(page.inner_text("body").split())[:220]
-                print(f"Not on Page 3 (URL={page.url}): '{body_snippet}'")
-                set_telemetry(stage="SESSION_EXPIRED", captcha_armed=False)
-                raise SessionExpired(
-                    "Session expired or redirected away from Page 3; returning to monitor to re-authenticate."
-                )
+        fill_page3_note(page)
 
-            fill_page3_note(page)
-
-            try:
-                pick_first_slot(page, max_forward_months=2)
-                with pre_lock:
-                    if pre_solved["code"]:
-                        armed = {
-                            "code": pre_solved["code"],
-                            "id": pre_solved["id"],
-                            "source": pre_solved["source"] or "2CAPTCHA",
-                        }
-                        pre_solved["gen"] += 1
-                        pre_solved["code"] = None
-                        pre_solved["id"] = None
-                        pre_solved["source"] = None
-                        set_telemetry(stage="PAGE_3_SUBMITTING", captcha_armed=False)
-                        return armed
-                set_telemetry(stage="PAGE_3_SUBMITTING", captcha_armed=False)
-                return None
-            except NoDatesAvailable as no_dates:
-                if deadline is not None and time.time() >= deadline:
-                    raise NoDatesAvailable(
-                        f"{no_dates} Workflow window ended; the next run will check again."
-                    ) from no_dates
-
-                start_presolve()
-
-                stamp = time.strftime("%H:%M:%S")
-                if time.time() - last_page3_notice > REALERT:
-                    update_backend_status_async(
-                        "RUNNING",
-                        event_type="NO_DATES_YET",
-                        message=f"{no_dates} Polling Page 3 at max speed with pre-solved CAPTCHA armed.",
-                    )
-                    notify(
-                        f"Estonia {CITY}: {no_dates} "
-                        "Polling Page 3 at max speed with pre-solved CAPTCHA armed."
-                    )
-                    last_page3_notice = time.time()
-
-                # Keep-alive every 45s via Uuenda (page.reload() resets the POST wizard back to Page 1)
-                if time.monotonic() - last_keepalive >= 45.0:
-                    print(f"[{stamp}] Keep-alive Page 3 CAPTCHA refresh...")
-                    with pre_lock:
-                        pre_solved["gen"] += 1
-                        pre_solved["code"] = None
-                        pre_solved["id"] = None
-                        pre_solved["source"] = None
-                    set_telemetry(captcha_armed=False)
-                    refresh_captcha_fast(page)
-                    last_keepalive = time.monotonic()
-                else:
-                    prev_btn = page.locator(
-                        ".flatpickr-prev-month:not(.flatpickr-disabled), "
-                        ".ui-datepicker-prev:not(.ui-state-disabled)"
-                    )
-                    for _ in range(2):
-                        if prev_btn.count() > 0 and prev_btn.first.is_visible():
-                            prev_btn.first.click()
-                            page.wait_for_timeout(60)
-                    page.wait_for_timeout(150)
-
-                cycle_ms = int((time.monotonic() - cycle_t0) * 1000)
-                set_telemetry(poll_ms=cycle_ms)
-    finally:
         try:
-            page.remove_listener("response", _log_page3_xhr)
-        except Exception:
-            pass
+            pick_first_slot(page, max_forward_months=2)
+            with pre_lock:
+                if pre_solved["code"]:
+                    armed = {
+                        "code": pre_solved["code"],
+                        "id": pre_solved["id"],
+                        "source": pre_solved["source"] or "2CAPTCHA",
+                    }
+                    pre_solved["gen"] += 1
+                    pre_solved["code"] = None
+                    pre_solved["id"] = None
+                    pre_solved["source"] = None
+                    set_telemetry(stage="PAGE_3_SUBMITTING", captcha_armed=False)
+                    return armed
+            set_telemetry(stage="PAGE_3_SUBMITTING", captcha_armed=False)
+            return None
+        except NoDatesAvailable as no_dates:
+            msg = str(no_dates)
+            if not logged_empty:
+                print(f"[{time.strftime('%H:%M:%S')}] Page 3: {msg}")
+                logged_empty = True
+
+            # Calendar dates are static HTML on Page 3; if zero dates are clickable, exit immediately to refresh
+            if "No selectable calendar dates" in msg:
+                raise
+
+            if deadline is not None and time.time() >= deadline:
+                raise NoDatesAvailable(
+                    f"{msg} Workflow window ended; the next run will check again."
+                ) from no_dates
+
+            if time.monotonic() - entered_at >= PAGE3_EMPTY_POLL_SECONDS:
+                raise NoDatesAvailable(
+                    f"{msg} Refreshing calendar via Page 1 after {PAGE3_EMPTY_POLL_SECONDS:.0f}s."
+                ) from no_dates
+
+            start_presolve()
+
+            prev_btn = page.locator(
+                ".flatpickr-prev-month:not(.flatpickr-disabled), "
+                ".ui-datepicker-prev:not(.ui-state-disabled)"
+            )
+            for _ in range(2):
+                if prev_btn.count() > 0 and prev_btn.first.is_visible():
+                    prev_btn.first.click()
+                    page.wait_for_timeout(40)
+            page.wait_for_timeout(1000)
+
+            cycle_ms = int((time.monotonic() - cycle_t0) * 1000)
+            set_telemetry(poll_ms=cycle_ms)
 
 
 def is_booking_confirmed(page, body_text: str) -> bool:
@@ -1005,7 +983,7 @@ def autofill_flow(page, service_label, deadline=None):
             page,
             f"page1_attempt_{attempt}",
             attempt=attempt,
-            settle_ms=120 if attempt == 1 else 80,
+            settle_ms=30 if attempt == 1 else 50,
             conf_threshold=LOCAL_CONF_THRESHOLD,
         )
         if not captcha_text:
@@ -1016,7 +994,7 @@ def autofill_flow(page, service_label, deadline=None):
             )
             continue
 
-        click_next(page, "next page", wait_ms=120)
+        click_next(page, "next page", wait_ms=0)
 
         is_page2 = (
             page.locator("#broneering_esindus").count() == 0
@@ -1055,7 +1033,7 @@ def autofill_flow(page, service_label, deadline=None):
     # Page 2 -> Instant ~15ms label-matched JS population -> Immediate Next
     set_telemetry(stage="PAGE_2_FILL", captcha_armed=False)
     fill_page2_instant(page, PROFILE)
-    click_next(page, "next page", wait_ms=120)
+    click_next(page, "next page", wait_ms=0)
 
     # Catch Page 2 validation errors explicitly instead of looping as SessionExpired
     if not is_page3_ready(page):
@@ -1096,7 +1074,7 @@ def autofill_flow(page, service_label, deadline=None):
                 page,
                 f"final_attempt_{attempt}",
                 attempt=attempt,
-                settle_ms=80,
+                settle_ms=0 if attempt == 1 else 50,
                 conf_threshold=FINAL_CONF_THRESHOLD,
             )
             if not captcha_text:
@@ -1125,7 +1103,7 @@ def autofill_flow(page, service_label, deadline=None):
 
         page.wait_for_load_state("domcontentloaded")
         check_waf_page(page, post_resp)
-        page.wait_for_timeout(250)
+        page.wait_for_timeout(100)
 
         body_text = page.inner_text("body").lower()
         has_confirmation = is_booking_confirmed(page, body_text)
