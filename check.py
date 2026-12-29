@@ -707,17 +707,21 @@ def fill_page3_note(page):
 
 
 def ensure_time_slot_checked(page):
-    """Ensures a non-disabled time-slot checkbox is checked. Returns True if one is selected."""
-    checked = page.locator("input[type=checkbox]:not([disabled]):checked")
+    """Ensures a visible, non-disabled time-slot checkbox is checked. Returns True if one is selected."""
+    checked = page.locator("input[type=checkbox]:not([disabled]):checked:visible")
     if checked.count() > 0:
         return True
-    unchecked = page.locator("input[type=checkbox]:not([disabled]):not(:checked)")
+    unchecked = page.locator("input[type=checkbox]:not([disabled]):not(:checked):visible")
     if unchecked.count() > 0:
         first_time = unchecked.first
-        first_time.check()
-        if not first_time.is_checked():
-            first_time.click()
-        return first_time.is_checked()
+        try:
+            first_time.check(timeout=3000)
+        except Exception:
+            try:
+                first_time.click(timeout=3000)
+            except Exception:
+                return False
+        return page.locator("input[type=checkbox]:not([disabled]):checked:visible").count() > 0
     return False
 
 
@@ -1154,14 +1158,18 @@ def autofill_flow(page, service_label, deadline=None):
                 event_type="SLOT_TAKEN",
                 message="Time slot was taken by another applicant during final submission.",
             )
-            remaining_times = page.locator("input[type=checkbox]:not([disabled]):not(:checked)")
+            remaining_times = page.locator("input[type=checkbox]:not([disabled]):not(:checked):visible")
             if remaining_times.count() > 0:
                 print("Selected time slot was taken; grabbing next available time slot immediately...")
-                first_rem = remaining_times.first
-                first_rem.check()
-                if not first_rem.is_checked():
-                    first_rem.click()
-                continue
+                try:
+                    remaining_times.first.check(timeout=3000)
+                    continue
+                except Exception:
+                    try:
+                        remaining_times.first.click(timeout=3000)
+                        continue
+                    except Exception:
+                        pass
             try:
                 send_photo(
                     page.screenshot(full_page=False),
@@ -1375,27 +1383,45 @@ def main():
                                     last_no_dates_notice = time.time()
                             except MonitoringStopped:
                                 raise
-                            except Exception as e:
+                            except RuntimeError as e:
+                                print(f"[{time.strftime('%H:%M:%S')}] Fatal profile/form error: {e}")
                                 set_telemetry(stage="ERROR", captcha_armed=False)
                                 update_backend_status(
                                     "ERROR",
                                     error_message=str(e),
                                     event_type="ERROR",
-                                    message=f"Automation error: {e}",
+                                    message=f"Fatal form error: {e}",
                                 )
-                                LAST_PROFILE_CHECK = 0.0
                                 try:
                                     send_photo(
                                         page.screenshot(full_page=True),
-                                        f"Auto-fill error: {e}",
+                                        f"Fatal form error: {e}",
                                         stage="error",
                                         blocking=True,
                                     )
                                 except Exception:
                                     pass
-                                notify(f"Auto-fill error: {e}\nBook manually: {URL}", blocking=True)
-                                _write_flag("stopped.flag", f"error: {e}")
+                                notify(f"Fatal form error: {e}\nFix profile details and restart.", blocking=True)
+                                _write_flag("stopped.flag", f"fatal: {e}")
                                 break
+                            except Exception as e:
+                                print(f"[{time.strftime('%H:%M:%S')}] Auto-fill transient error: {e}")
+                                set_telemetry(stage="ERROR", captcha_armed=False)
+                                update_backend_status_async(
+                                    "RUNNING",
+                                    error_message=str(e),
+                                    event_type="ERROR",
+                                    message=f"Transient automation error (retrying): {e}",
+                                )
+                                try:
+                                    send_photo(
+                                        page.screenshot(full_page=False),
+                                        f"Transient auto-fill error: {e}",
+                                        stage="error",
+                                    )
+                                except Exception:
+                                    pass
+                                notify(f"Transient auto-fill error (retrying): {e}")
             except WafBlocked as wb:
                 waf_fails += 1
                 print(f"[{time.strftime('%H:%M:%S')}] {wb} (waf_fails={waf_fails}, rotation={WAF_ROTATIONS}/{MAX_WAF_ROTATIONS})")

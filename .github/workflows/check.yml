@@ -40,7 +40,10 @@ jobs:
 
       - name: Detect Playwright version
         id: pw
-        run: echo "version=$(python -c 'import importlib.metadata; print(importlib.metadata.version(\"playwright\"))')" >> "$GITHUB_OUTPUT"
+        run: |
+          PW_VER=$(python -c "import importlib.metadata; print(importlib.metadata.version('playwright'))")
+          test -n "$PW_VER"
+          echo "version=${PW_VER}" >> "$GITHUB_OUTPUT"
 
       - name: Cache Playwright browsers
         id: pw-cache
