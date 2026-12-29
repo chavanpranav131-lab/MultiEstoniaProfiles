@@ -1044,6 +1044,10 @@ def autofill_flow(page, service_label, deadline=None):
         ensure_profile_running()
         print(f"Final CAPTCHA attempt {attempt}/3")
         if attempt > 1:
+            # Guard in case a late navigation from the previous attempt already landed on confirmation
+            if is_booking_confirmed(page.inner_text("body").lower()):
+                success_final = True
+                break
             fill_page3_note(page)
             if not ensure_time_slot_checked(page, use_offset=False):
                 pick_first_slot(page, max_forward_months=2, use_offset=False)
@@ -1058,30 +1062,26 @@ def autofill_flow(page, service_label, deadline=None):
         if not captcha_text:
             continue
 
-        # Fire click FIRST, capture screenshot while POST is in flight, and wait for the real POST response
+        # Fire click FIRST, capture in-flight screenshot with a tight cap, and wait for the NEW document to commit
         book_btn = page.get_by_role("button", name=re.compile("book the appointment", re.I)).first
         post_resp = None
         try:
-            with page.expect_response(
-                lambda r: r.request.method == "POST" and "broneering.mfa.ee" in r.url,
-                timeout=15000,
-            ) as resp_info:
+            with page.expect_navigation(wait_until="domcontentloaded", timeout=15000) as nav_info:
                 book_btn.click(no_wait_after=True)
                 try:
                     send_photo(
-                        page.screenshot(full_page=False),
+                        page.screenshot(full_page=False, timeout=1500),
                         f"Page 3 submitted: date, note & {source} CAPTCHA filled (attempt {attempt}/3)",
                         stage="before_submit",
                     )
                 except Exception:
                     pass
-            post_resp = resp_info.value
+            post_resp = nav_info.value
         except Exception:
-            pass
+            page.wait_for_load_state("domcontentloaded")
 
-        page.wait_for_load_state("domcontentloaded")
         check_waf_page(page, post_resp)
-        page.wait_for_timeout(80)
+        page.wait_for_timeout(50)
 
         body_raw = page.inner_text("body")
         body_text = body_raw.lower()
@@ -1139,7 +1139,7 @@ def autofill_flow(page, service_label, deadline=None):
                 "Time slot was taken by another applicant during final submission."
             )
         else:
-            snippet = " ".join(body_raw.split())[:260]
+            snippet = " ".join(body_raw.split())[:600]
             print(f"Final submit ({source}) did not confirm (attempt {attempt}/3). Body='{snippet}'")
             if captcha_id:
                 try:
@@ -1184,7 +1184,7 @@ def load_page(page):
             ensure_profile_running()
             resp = page.goto(URL, wait_until="domcontentloaded", timeout=40000)
             check_waf_page(page, resp)
-            page.wait_for_selector("#broneering_esindus", timeout=30000)
+            page.wait_for_selector("#broneering_esindus", timeout=8000)
             return True
         except (MonitoringStopped, WafBlocked, requests.RequestException):
             raise
@@ -1198,7 +1198,14 @@ def load_page(page):
             print(f"Load attempt {attempt + 1} failed (HTTP {status} | title='{title}'): {e}")
             if snippet and attempt == 0:
                 print(f"Page body snippet: '{snippet}'")
-            page.wait_for_timeout(1500)
+            # If the portal loaded but served a non-Page-1 wizard/summary screen, clear session cookies to reset
+            if status == 200 and "booking for an appointment" in title.lower():
+                try:
+                    page.context.clear_cookies()
+                    print("Cleared stale portal session cookies before retry.")
+                except Exception:
+                    pass
+            page.wait_for_timeout(1000)
     return False
 
 
