@@ -4,6 +4,8 @@ System Chrome Fast-Start, Pre-Warmed ONNX (0.45 threshold) + 2Captcha (6-char st
 Zero-Blocking Hot Path (Background Profile Sync), Multi-Profile Time-Slot Offset,
 Fresh Post-Date-Click Page 3 CAPTCHA Solve, Silent F5 XHR WAF Detection, 340m Watchdog.
 """
+import hashlib
+import io
 import os
 import re
 import shutil
@@ -479,7 +481,9 @@ def ensure_service_selected(page, service_label):
         except WafBlocked:
             raise
         except Exception:
-            sel.select_option(label=service_label, timeout=3000)
+            after_text = sel.evaluate("el => el.options[el.selectedIndex]?.text?.trim() || ''")
+            if after_text != service_label:
+                sel.select_option(label=service_label, timeout=3000)
     except WafBlocked:
         raise
     except Exception:
@@ -557,21 +561,51 @@ def captcha_input(page):
 
 
 def captcha_image(page):
-    loc = page.locator("img[src*='captcha' i], img[id*='captcha' i], img[alt*='captcha' i]")
-    if loc.count() == 0:
-        loc = captcha_input(page).locator("xpath=preceding::img[1]")
-    return loc.first
+    for selector in (
+        "form img[src*='captcha' i], form img[id*='captcha' i], form img[alt*='captcha' i]",
+        "img[src*='captcha' i], img[id*='captcha' i], img[alt*='captcha' i]",
+        "form img[src^='data:image']",
+    ):
+        loc = page.locator(selector)
+        if loc.count() > 0:
+            return loc.first
+    return captcha_input(page).locator("xpath=preceding::img[1]").first
+
+
+def _captcha_src(page) -> str:
+    try:
+        return captcha_image(page).get_attribute("src", timeout=500) or ""
+    except Exception:
+        return ""
+
+
+def _captcha_src_sig(src: str) -> str:
+    if not src:
+        return "empty"
+    return f"len={len(src)}:{hashlib.sha1(src.encode('utf-8', 'ignore')).hexdigest()[:8]}"
+
+
+def _is_blank_png(png_bytes: bytes) -> bool:
+    """<0.5ms check to catch solid-white/solid-black unrendered CAPTCHA screenshots before hitting 2Captcha."""
+    try:
+        import numpy as np
+        from PIL import Image
+
+        arr = np.asarray(Image.open(io.BytesIO(png_bytes)).convert("L"), dtype=np.float32)
+        return float(arr.std()) < 6.0
+    except Exception:
+        return False
 
 
 def wait_captcha_ready(page, timeout=1500) -> bool:
-    """Returns immediately (0ms) if the CAPTCHA image is painted with valid dimensions."""
+    """Returns immediately (0ms) if the CAPTCHA image is painted with valid CAPTCHA dimensions."""
     try:
         img_el = captcha_image(page)
         handle = img_el.element_handle(timeout=timeout)
         if handle is None:
             return False
         page.wait_for_function(
-            "img => Boolean(img && img.complete && img.naturalWidth > 40 && img.naturalHeight > 15)",
+            "img => Boolean(img && img.complete && img.naturalWidth >= 80 && img.naturalHeight >= 20 && img.naturalWidth > img.naturalHeight)",
             arg=handle,
             timeout=timeout,
         )
@@ -653,27 +687,50 @@ def solve_captcha_hybrid(
     try:
         if settle_ms > 0:
             page.wait_for_timeout(settle_ms)
-        if not wait_captcha_ready(page, timeout=2000):
-            refresh_captcha_fast(page)
-        png_bytes = captcha_image(page).screenshot()
-        captcha_text, captcha_id, source = solve_captcha_bytes_hybrid(
-            png_bytes,
-            stage,
-            attempt=attempt,
-            conf_threshold=conf_threshold,
-        )
 
-        if len(captcha_text) == 6:
-            captcha_input(page).fill(captcha_text)
-            return captcha_text, captcha_id, source
-        else:
-            print(f"[{stage}] Discarding invalid {source} CAPTCHA length ({len(captcha_text)}): '{captcha_text}'")
-            if captcha_id:
-                try:
-                    solver.report(captcha_id, False)
-                except Exception:
-                    pass
-            refresh_captcha_fast(page)
+        # Re-capture up to 3x locally if mid-paint/blank; never upload a blank image to 2Captcha
+        for capture_try in range(3):
+            if not wait_captcha_ready(page, timeout=2000):
+                refresh_captcha_fast(page)
+            png_bytes = captcha_image(page).screenshot()
+            if not _is_blank_png(png_bytes):
+                if local_solver is not None and attempt <= 2:
+                    pred, conf, ms = local_solver.solve(png_bytes)
+                    if len(pred) == 6 and conf >= conf_threshold:
+                        print(f"[{stage}] LOCAL solved '{pred}' (conf={conf:.2f}, {ms:.1f}ms)")
+                        captcha_input(page).fill(pred)
+                        return pred, None, "LOCAL"
+                    if len(pred) == 0 and conf < 0.05 and capture_try < 2:
+                        print(f"[{stage}] Blank/unreadable capture #{capture_try + 1} (conf=0.00); retrying screenshot...")
+                        page.wait_for_timeout(150)
+                        continue
+                    print(
+                        f"[{stage}] LOCAL low confidence '{pred}' (conf={conf:.2f}, {ms:.1f}ms, req>={conf_threshold:.2f}) "
+                        "-> falling back to 2Captcha"
+                    )
+                    code, cid = solve_captcha_bytes_with_2captcha(png_bytes, stage)
+                    source = "2CAPTCHA"
+                else:
+                    code, cid = solve_captcha_bytes_with_2captcha(png_bytes, stage)
+                    source = "2CAPTCHA"
+
+                if len(code) == 6:
+                    captcha_input(page).fill(code)
+                    return code, cid, source
+                print(f"[{stage}] Discarding invalid {source} CAPTCHA length ({len(code)}): '{code}'")
+                if cid:
+                    try:
+                        solver.report(cid, False)
+                    except Exception:
+                        pass
+                refresh_captcha_fast(page)
+                return None, None, "NONE"
+
+            print(f"[{stage}] Blank CAPTCHA screenshot #{capture_try + 1}; waiting 150ms...")
+            if capture_try == 1:
+                refresh_captcha_fast(page)
+            else:
+                page.wait_for_timeout(150)
     except Exception as e:
         print(f"CAPTCHA solver error on {stage}: {e}")
     return None, None, "NONE"
@@ -1034,8 +1091,32 @@ def autofill_flow(page, service_label, deadline=None):
             f"Redirected away after Page 2 submit (not on Page 3): {body_snippet}"
         )
 
-    # Page 3: Pick free slot -> solve guaranteed-fresh CAPTCHA via warmed ONNX (~5-10ms) -> Submit
+    # Page 3: Pick free slot -> wait for any post-date-click CAPTCHA swap -> solve via warmed ONNX -> Submit
+    src_before_date = _captcha_src(page)
     wait_for_dates_on_page3(page, deadline)
+    if src_before_date:
+        try:
+            page.wait_for_function(
+                """(prev) => {
+                    const img = document.querySelector(
+                        "form img[src*='captcha' i], img[src*='captcha' i], form img[src^='data:image']"
+                    );
+                    if (!img) return false;
+                    const cur = img.getAttribute('src') || '';
+                    return cur !== prev && img.complete && img.naturalWidth >= 80 && img.naturalHeight >= 20;
+                }""",
+                arg=src_before_date,
+                timeout=500,
+            )
+        except Exception:
+            pass
+    src_after_date = _captcha_src(page)
+    sig_before = _captcha_src_sig(src_before_date)
+    sig_after = _captcha_src_sig(src_after_date)
+    if sig_before != sig_after:
+        print(f"[PAGE3_CAPTCHA] Swapped after date click ({sig_before} -> {sig_after})")
+    else:
+        print(f"[PAGE3_CAPTCHA] Unchanged after date click ({sig_after})")
     fill_page3_note(page)
 
     success_final = False
@@ -1139,8 +1220,8 @@ def autofill_flow(page, service_label, deadline=None):
                 "Time slot was taken by another applicant during final submission."
             )
         else:
-            snippet = " ".join(body_raw.split())[:600]
-            print(f"Final submit ({source}) did not confirm (attempt {attempt}/3). Body='{snippet}'")
+            tail = " ".join(body_raw.split())[-350:]
+            print(f"Final submit ({source}) did not confirm (attempt {attempt}/3). Tail='{tail}'")
             if captcha_id:
                 try:
                     solver.report(captcha_id, False)
@@ -1148,7 +1229,7 @@ def autofill_flow(page, service_label, deadline=None):
                     pass
             try:
                 send_photo(
-                    page.screenshot(full_page=False),
+                    page.screenshot(full_page=True),
                     f"Final CAPTCHA ({source}) rejected / submission failed (attempt {attempt}/3). Retrying.",
                     stage="final_retry",
                 )
@@ -1165,6 +1246,7 @@ def autofill_flow(page, service_label, deadline=None):
         return False
 
     set_telemetry(stage="BOOKED", captcha_armed=False)
+    print(f"[{time.strftime('%H:%M:%S')}] BOOKED automatically via {final_source}!")
     send_photo(
         page.screenshot(full_page=True),
         "CONFIRMED: Final booking confirmation page",
@@ -1335,11 +1417,19 @@ def main():
                                     _write_flag("booked.flag", "1")
                                     update_backend_status("BOOKED")
                                 else:
+                                    try:
+                                        page.context.clear_cookies()
+                                    except Exception:
+                                        pass
                                     notify("Auto-fill stopped (CAPTCHA failed). Continuing to monitor...")
                             except WafBlocked:
                                 raise
                             except SessionExpired as se:
                                 print(f"[{time.strftime('%H:%M:%S')}] {se}")
+                                try:
+                                    page.context.clear_cookies()
+                                except Exception:
+                                    pass
                                 update_backend_status_async(
                                     "RUNNING",
                                     event_type="SESSION_EXPIRED",
@@ -1347,6 +1437,10 @@ def main():
                                 )
                             except NoDatesAvailable as nda:
                                 print(f"[{time.strftime('%H:%M:%S')}] {nda} Continuing continuous loop...")
+                                try:
+                                    page.context.clear_cookies()
+                                except Exception:
+                                    pass
                                 if time.time() - last_no_dates_notice > REALERT:
                                     update_backend_status_async(
                                         "RUNNING",
