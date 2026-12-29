@@ -2,6 +2,7 @@
 Estonian MFA booking monitor - v10.6 (Availability History Removed, Backend 500 Resilience & Startup Retries, Hybrid Local ONNX + 2Captcha Fallback, Page 1 Render Polish, 150ms Page 3 Loop, Single-Sweep JS Calendar, Live Dashboard Telemetry, Page 3 Screenshots Preserved)
 """
 import os, re, sys, threading, time, requests
+from urllib.parse import unquote, urlsplit
 from collections import deque
 from twocaptcha import TwoCaptcha
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_playwright
@@ -132,6 +133,10 @@ class NoDatesAvailable(Exception):
 
 
 class SessionExpired(Exception):
+    pass
+
+
+class WafBlocked(Exception):
     pass
 
 
@@ -316,7 +321,33 @@ def send_photo(data: bytes, caption: str, stage: str = "general", blocking: bool
 
 
 def create_fast_context(browser):
-    context = browser.new_context(viewport={"width": 1280, "height": 1600})
+    major_ver = browser.version.split(".")[0] if getattr(browser, "version", "") else "131"
+    context_kwargs = {
+        "viewport": {"width": 1280, "height": 1600},
+        "locale": "en-US",
+        "user_agent": (
+            f"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            f"(KHTML, like Gecko) Chrome/{major_ver}.0.0.0 Safari/537.36"
+        ),
+        "extra_http_headers": {
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    }
+    proxy_url = os.environ.get("PROXY_URL", "").strip()
+    if proxy_url:
+        parsed = urlsplit(proxy_url)
+        host_port = f"{parsed.hostname}:{parsed.port}" if parsed.port else parsed.hostname
+        proxy_cfg = {"server": f"{parsed.scheme}://{host_port}"}
+        if parsed.username:
+            proxy_cfg["username"] = unquote(parsed.username)
+        if parsed.password:
+            proxy_cfg["password"] = unquote(parsed.password)
+        context_kwargs["proxy"] = proxy_cfg
+
+    context = browser.new_context(**context_kwargs)
+    context.add_init_script(
+        "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
+    )
     context.set_default_timeout(15000)
     page = context.new_page()
 
@@ -978,9 +1009,13 @@ def load_page(page):
         try:
             ensure_profile_running()
             resp = page.goto(URL, wait_until="domcontentloaded", timeout=40000)
+            title = (page.title() or "").strip()
+            if "request rejected" in title.lower():
+                snippet = " ".join(page.inner_text("body").split())[:180]
+                raise WafBlocked(f"F5 WAF rejected request (HTTP {resp.status if resp else '?'}): {snippet}")
             page.wait_for_selector("#broneering_esindus", timeout=30000)
             return True
-        except (MonitoringStopped, requests.RequestException):
+        except (MonitoringStopped, WafBlocked, requests.RequestException):
             raise
         except Exception as e:
             status = resp.status if resp else "no-response"
@@ -1049,10 +1084,13 @@ def main():
 
     start = time.time()
     last_no_dates_notice = 0.0
-    last_key, load_fails, booked = None, 0, False
+    last_key, load_fails, waf_fails, booked = None, 0, 0, False
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(
+            headless=True,
+            args=["--disable-blink-features=AutomationControlled"],
+        )
         context, page = create_fast_context(browser)
 
         while True:
@@ -1089,6 +1127,7 @@ def main():
                     continue
                 else:
                     load_fails = 0
+                    waf_fails = 0
                     services = get_services(page, CITY)
                     stamp = time.strftime("%H:%M:%S")
                     print(f"[{stamp}] {CITY} services:", services)
@@ -1152,6 +1191,24 @@ def main():
                                     notify(f"Auto-fill error: {e}\nBook manually: {URL}")
                     else:
                         last_key = None
+            except WafBlocked as wb:
+                waf_fails += 1
+                print(f"[{time.strftime('%H:%M:%S')}] {wb} (waf_fails={waf_fails})")
+                if waf_fails >= 2:
+                    print("F5 WAF rejected this runner IP twice; exiting immediately to self-chain on a fresh IP...")
+                    update_backend_status(
+                        "RUNNING",
+                        event_type="ERROR",
+                        message="F5 WAF rejected this runner IP; rotating to a fresh runner.",
+                    )
+                    break
+                try:
+                    page.close()
+                    context.close()
+                except Exception:
+                    pass
+                context, page = create_fast_context(browser)
+                continue
             except MonitoringStopped as e:
                 print(e)
                 with open(f"{FLAG_DIR}/stopped.flag", "w", encoding="utf-8") as flag:
