@@ -497,9 +497,13 @@ def solve_captcha_hybrid(page, stage, attempt=1, settle_ms=100):
     return None, None, "NONE"
 
 
-def click_next(page, name_pat="next page|book the appointment", wait_ms=600):
-    page.get_by_role("button", name=re.compile(name_pat, re.I)).first.click()
-    page.wait_for_load_state("domcontentloaded")
+def click_next(page, name_pat="next page|book the appointment", wait_ms=150):
+    btn = page.get_by_role("button", name=re.compile(name_pat, re.I)).first
+    try:
+        with page.expect_navigation(wait_until="domcontentloaded", timeout=15000):
+            btn.click()
+    except Exception:
+        page.wait_for_load_state("domcontentloaded")
     if wait_ms > 0:
         page.wait_for_timeout(wait_ms)
 
@@ -524,8 +528,8 @@ def fill_page3_note(page):
 
 def pick_first_slot(page, max_forward_months=2):
     """
-    Single-sweep JS calendar scan (with visibility guard to prevent clicking hidden template dates)
-    followed by verified time-slot checkbox selection.
+    Scans every visible selectable date across current + next `max_forward_months` months.
+    If a selectable date has 0 free time slots, immediately checks the next selectable date.
     """
     day_selectors = [
         ".flatpickr-day:not(.flatpickr-disabled):not(.prevMonthDay):not(.nextMonthDay)",
@@ -542,30 +546,57 @@ def pick_first_slot(page, max_forward_months=2):
         "xpath=//div[contains(@class,'flatpickr-months') or contains(@class,'datepicker')]//*[normalize-space(text())='>']",
     ]
 
-    found_day = False
+    any_day_clicked = False
     for month_offset in range(max_forward_months + 1):
-        # Single DOM sweep checking all 5 date selectors at once and filtering for visible elements only
-        clicked_in_sweep = page.evaluate(
+        day_count = page.evaluate(
             """(selectors) => {
                 for (const sel of selectors) {
-                    const candidates = document.querySelectorAll(sel);
-                    for (const el of candidates) {
+                    const visible = Array.from(document.querySelectorAll(sel)).filter((el) => {
                         const rect = el.getBoundingClientRect();
-                        if (el.offsetParent !== null && rect.width > 0 && rect.height > 0) {
-                            el.click();
-                            return true;
-                        }
-                    }
+                        return el.offsetParent !== null && rect.width > 0 && rect.height > 0;
+                    });
+                    if (visible.length > 0) return visible.length;
                 }
-                return false;
+                return 0;
             }""",
             day_selectors,
         )
-        if clicked_in_sweep:
-            print(f"Found selectable date at month offset +{month_offset}")
-            broadcast_dates_open()
-            found_day = True
-            break
+
+        for day_idx in range(day_count):
+            clicked = page.evaluate(
+                """([selectors, targetIdx]) => {
+                    for (const sel of selectors) {
+                        const visible = Array.from(document.querySelectorAll(sel)).filter((el) => {
+                            const rect = el.getBoundingClientRect();
+                            return el.offsetParent !== null && rect.width > 0 && rect.height > 0;
+                        });
+                        if (visible.length > targetIdx) {
+                            visible[targetIdx].click();
+                            return true;
+                        }
+                    }
+                    return false;
+                }""",
+                [day_selectors, day_idx],
+            )
+            if not clicked:
+                continue
+
+            any_day_clicked = True
+            times = page.locator("input[type=checkbox]:not([disabled]):not(:checked)")
+            try:
+                times.first.wait_for(state="visible", timeout=1200)
+            except Exception:
+                pass
+
+            if times.count() > 0:
+                print(f"Found free time slot on date #{day_idx + 1} at month offset +{month_offset}")
+                broadcast_dates_open()
+                first_time = times.first
+                first_time.check()
+                if not first_time.is_checked():
+                    first_time.click()
+                return
 
         if month_offset < max_forward_months:
             clicked_next = False
@@ -579,23 +610,11 @@ def pick_first_slot(page, max_forward_months=2):
             if not clicked_next:
                 break
 
-    if not found_day:
-        raise NoDatesAvailable(
-            f"No selectable calendar dates were available across the current + next {max_forward_months} months."
-        )
-
-    # Wait for time-slot checkbox to attach & enable, click normally (no force=True), and verify checked state
-    times = page.locator("input[type=checkbox]:not([disabled]):not(:checked)")
-    try:
-        times.first.wait_for(state="visible", timeout=2000)
-    except Exception:
-        pass
-    if times.count() == 0:
-        raise NoDatesAvailable("Date selected, but no free time slots were available.")
-    first_time = times.first
-    first_time.check()
-    if not first_time.is_checked():
-        first_time.click()
+    if any_day_clicked:
+        raise NoDatesAvailable("Dates were selectable, but no free time slots were available on any of them.")
+    raise NoDatesAvailable(
+        f"No selectable calendar dates were available across the current + next {max_forward_months} months."
+    )
 
 
 def wait_for_dates_on_page3(page, deadline=None):
@@ -646,13 +665,8 @@ def wait_for_dates_on_page3(page, deadline=None):
         ensure_profile_running()
 
         if not is_page3_ready(page):
-            body_snippet = " ".join(page.inner_text("body").split())[:300]
-            print(f"[DIAG] Not on Page 3! URL={page.url} | Body='{body_snippet}'")
-            send_photo(
-                page.screenshot(full_page=False),
-                f"DIAG Page 3 missing: {body_snippet[:150]}",
-                stage="diag_page3",
-            )
+            body_snippet = " ".join(page.inner_text("body").split())[:220]
+            print(f"Not on Page 3 (URL={page.url}): '{body_snippet}'")
             set_telemetry(stage="SESSION_EXPIRED", captcha_armed=False)
             raise SessionExpired(
                 "Session expired or redirected away from Page 3; returning to monitor to re-authenticate."
@@ -702,9 +716,9 @@ def wait_for_dates_on_page3(page, deadline=None):
                 )
                 last_page3_notice = time.time()
 
-            # Keep-alive reload every 45s increments generation ID so stale mid-flight solves are discarded
+            # Keep-alive every 45s via Uuenda (page.reload() resets the POST wizard back to Page 1)
             if time.monotonic() - last_full_reload >= 45.0:
-                print(f"[{stamp}] Keep-alive Page 3 reload...")
+                print(f"[{stamp}] Keep-alive Page 3 CAPTCHA refresh...")
                 with pre_lock:
                     pre_solved["gen"] += 1
                     pre_solved["code"] = None
@@ -712,12 +726,8 @@ def wait_for_dates_on_page3(page, deadline=None):
                     pre_solved["source"] = None
                     pre_solved["src"] = None
                 set_telemetry(captcha_armed=False)
-                try:
-                    page.reload(wait_until="domcontentloaded", timeout=40000)
-                except PlaywrightTimeoutError as error:
-                    print(f"Page 3 reload timed out; retrying: {error}")
+                refresh_captcha_fast(page)
                 last_full_reload = time.monotonic()
-                page.wait_for_timeout(250)
             else:
                 prev_btn = page.locator(".flatpickr-prev-month:not(.flatpickr-disabled), .ui-datepicker-prev:not(.ui-state-disabled)")
                 for _ in range(2):
@@ -729,15 +739,37 @@ def wait_for_dates_on_page3(page, deadline=None):
             cycle_ms = int((time.monotonic() - cycle_t0) * 1000)
             set_telemetry(poll_ms=cycle_ms)
 
+def ensure_service_selected(page, service_label):
+    """Selects the service only if not already selected, waiting for any XHR update to settle."""
+    sel = page.locator("#broneering_toiming")
+    if sel.count() == 0:
+        return
+    try:
+        current_text = sel.evaluate("el => el.options[el.selectedIndex]?.text?.trim() || ''")
+        if current_text == service_label:
+            return
+        try:
+            with page.expect_response(lambda r: "broneering" in r.url and r.status == 200, timeout=1500):
+                sel.select_option(label=service_label, timeout=3000)
+        except Exception:
+            sel.select_option(label=service_label, timeout=3000)
+    except Exception:
+        pass            
+
 
 def autofill_flow(page, service_label, deadline=None):
     ensure_profile_running()
     set_telemetry(stage="PAGE_1_CAPTCHA", captcha_armed=False)
-    page.locator("#broneering_toiming").select_option(label=service_label)
-    page.wait_for_timeout(80)
+    ensure_service_selected(page, service_label)
 
-    # Bind session cookie with fast image-change verification
-    refresh_captcha_fast(page)
+    # Only click Uuenda if the CAPTCHA image isn't already rendered
+    img_el = captcha_image(page)
+    try:
+        loaded = img_el.evaluate("img => Boolean(img && img.complete && img.naturalWidth > 0)")
+    except Exception:
+        loaded = False
+    if not loaded:
+        refresh_captcha_fast(page)
 
     # Page 1 -> Hybrid CAPTCHA -> Next -> Verify Page 2 advance (up to 3 tries)
     success = False
@@ -748,7 +780,7 @@ def autofill_flow(page, service_label, deadline=None):
             page,
             f"page1_attempt_{attempt}",
             attempt=attempt,
-            settle_ms=350 if attempt == 1 else 100,
+            settle_ms=150 if attempt == 1 else 100,
         )
         if not captcha_text:
             update_backend_status(
@@ -758,9 +790,12 @@ def autofill_flow(page, service_label, deadline=None):
             )
             continue
 
-        click_next(page, "next page", wait_ms=600)
+        click_next(page, "next page", wait_ms=150)
 
-        is_page2 = page.locator("input[type='text'], input[type='email'], input[type='tel'], input:not([type])").count() >= 3
+        is_page2 = (
+            page.locator("input[type='text'], input[type='email'], input[type='tel'], input:not([type])").count() >= 3
+            and page.locator("#broneering_esindus").count() == 0
+        )
         if is_page2:
             if captcha_id:
                 try:
@@ -770,34 +805,17 @@ def autofill_flow(page, service_label, deadline=None):
             success = True
             break
         else:
-            err_texts = [
-                t.strip()
-                for t in page.locator(
-                    ".alert, .error, .invalid-feedback, .help-block, .form-error-message, [role='alert'], .text-danger"
-                ).all_inner_texts()
-                if t.strip()
-            ][:5]
-            body_snippet = " ".join(page.inner_text("body").split())[:300]
+            body_snippet = " ".join(page.inner_text("body").split())[:260]
             print(
                 f"Page 1 CAPTCHA ({source}) rejected or didn't advance (attempt {attempt}). "
-                f"URL={page.url} | Errors={err_texts} | Body='{body_snippet}'"
+                f"Body='{body_snippet}'"
             )
-            if attempt == 1:
-                send_photo(
-                    page.screenshot(full_page=False),
-                    f"DIAG Page 1 reject ({source}): {err_texts or body_snippet[:120]}",
-                    stage="diag_page1",
-                )
             if captcha_id:
                 try:
                     solver.report(captcha_id, False)
                 except Exception:
                     pass
-            try:
-                if page.locator("#broneering_toiming").count() > 0:
-                    page.locator("#broneering_toiming").select_option(label=service_label)
-            except Exception:
-                pass
+            ensure_service_selected(page, service_label)
 
     if not success:
         notify("Auto-fill failed: Page 1 CAPTCHA rejected after 3 attempts.")
@@ -811,7 +829,21 @@ def autofill_flow(page, service_label, deadline=None):
     # Page 2 -> Instant ~15ms JS population -> Immediate Next
     set_telemetry(stage="PAGE_2_FILL", captcha_armed=False)
     fill_page2_instant(page, PROFILE)
-    click_next(page, "next page", wait_ms=500)
+    click_next(page, "next page", wait_ms=150)
+
+    # Catch Page 2 validation errors explicitly instead of looping as SessionExpired
+    if not is_page3_ready(page):
+        body_snippet = " ".join(page.inner_text("body").split())[:300]
+        still_on_page2 = (
+            page.locator("#broneering_esindus").count() == 0
+            and page.locator("input[type='text'], input[type='email'], input[type='tel'], input:not([type])").count() >= 3
+        )
+        if still_on_page2:
+            raise RuntimeError(f"Page 2 form validation failed: {body_snippet}")
+        set_telemetry(stage="SESSION_EXPIRED", captcha_armed=False)
+        raise SessionExpired(
+            f"Redirected away after Page 2 submit (not on Page 3): {body_snippet}"
+        )
 
     # Page 3: All profiles sit pre-armed here -> Instant sub-second submit (Page 3 screenshots preserved)
     presolved_captcha = wait_for_dates_on_page3(page, deadline)
@@ -837,16 +869,26 @@ def autofill_flow(page, service_label, deadline=None):
             if not captcha_text:
                 continue
 
-        # Fire click FIRST with zero screenshot blocking before the HTTP POST, then capture Page 3 screenshot
+        # Fire click FIRST, capture screenshot while POST is in flight, and wait for the real POST response
         book_btn = page.get_by_role("button", name=re.compile("book the appointment", re.I)).first
-        book_btn.click(no_wait_after=True)
-        send_photo(
-            page.screenshot(full_page=False),
-            f"Page 3 submitted: date, note & {source} CAPTCHA filled (attempt {attempt}/3)",
-            stage="before_submit",
-        )
+        try:
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and "broneering.mfa.ee" in r.url,
+                timeout=15000,
+            ):
+                book_btn.click(no_wait_after=True)
+                try:
+                    send_photo(
+                        page.screenshot(full_page=False),
+                        f"Page 3 submitted: date, note & {source} CAPTCHA filled (attempt {attempt}/3)",
+                        stage="before_submit",
+                    )
+                except Exception:
+                    pass
+        except Exception:
+            pass
         page.wait_for_load_state("domcontentloaded")
-        page.wait_for_timeout(700)
+        page.wait_for_timeout(300)
 
         body_text = page.inner_text("body").lower()
         has_confirmation = any(w in body_text for w in ("booked", "confirmation", "success"))
@@ -1073,14 +1115,14 @@ def main():
                                     else:
                                         notify("Auto-fill stopped (CAPTCHA failed). Continuing to monitor...")
                                 except SessionExpired as se:
-                                    print(f"[{stamp}] {se}")
+                                    print(f"[{time.strftime('%H:%M:%S')}] {se}")
                                     update_backend_status(
                                         "RUNNING",
                                         event_type="SESSION_EXPIRED",
                                         message=str(se),
                                     )
                                 except NoDatesAvailable as nda:
-                                    print(f"[{stamp}] {nda} Continuing continuous loop...")
+                                    print(f"[{time.strftime('%H:%M:%S')}] {nda} Continuing continuous loop...")
                                     if time.time() - last_no_dates_notice > REALERT:
                                         update_backend_status(
                                             "RUNNING",
