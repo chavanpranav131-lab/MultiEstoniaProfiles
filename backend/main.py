@@ -10,6 +10,7 @@ import shutil
 import time
 import uuid
 import zipfile
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from email.utils import parseaddr
 from io import BytesIO
@@ -178,12 +179,24 @@ app = FastAPI(
 
 SSE_SUBSCRIBERS: set[asyncio.Queue] = set()
 MAIN_EVENT_LOOP: Optional[asyncio.AbstractEventLoop] = None
+WATCHDOG_TASK: Optional[asyncio.Task] = None
 
 
 @app.on_event("startup")
 async def capture_event_loop() -> None:
-    global MAIN_EVENT_LOOP
+    global MAIN_EVENT_LOOP, WATCHDOG_TASK
     MAIN_EVENT_LOOP = asyncio.get_running_loop()
+    WATCHDOG_TASK = asyncio.create_task(runner_watchdog_loop())
+
+
+@app.on_event("shutdown")
+async def stop_watchdog() -> None:
+    if WATCHDOG_TASK and not WATCHDOG_TASK.done():
+        WATCHDOG_TASK.cancel()
+        try:
+            await WATCHDOG_TASK
+        except asyncio.CancelledError:
+            pass
 
 
 def broadcast_sse(event_name: str, payload: dict) -> None:
@@ -240,6 +253,16 @@ GH_OWNER = os.getenv("GH_OWNER", "")
 GH_REPO = os.getenv("GH_REPO", "")
 GH_WORKFLOW_FILE = os.getenv("GH_WORKFLOW_FILE", "check.yml")
 GH_REF = os.getenv("GH_REF", "main")
+GH_WEBHOOK_SECRET = os.getenv("GH_WEBHOOK_SECRET", "").strip()
+WATCHDOG_STALE_SECONDS = int(os.getenv("WATCHDOG_STALE_SECONDS", "150"))
+RECOVERY_COOLDOWN_SECONDS = 120.0
+RECOVERY_MAX_PER_WINDOW = 4
+RECOVERY_WINDOW_SECONDS = 1200.0  # 20 minutes
+
+RECOVERY_LOCKS: dict[str, asyncio.Lock] = {}
+LAST_AUTO_DISPATCH: dict[str, float] = {}
+AUTO_RESTART_HISTORY: dict[str, deque] = {}
+LAST_RATE_LIMIT_ALERT: dict[str, float] = {}
 PUSH_VAPID_PUBLIC_KEY = os.getenv("PUSH_VAPID_PUBLIC_KEY", "").strip()
 PUSH_VAPID_PRIVATE_KEY = os.getenv("PUSH_VAPID_PRIVATE_KEY", "").strip()
 PUSH_VAPID_SUBJECT = os.getenv("PUSH_VAPID_SUBJECT", "").strip()
@@ -2040,6 +2063,8 @@ async def start_profile_monitor(
     profile.current_stage = "STARTING"
     profile.captcha_armed = False
     profile.poll_ms = None
+    profile.last_heartbeat_at = datetime.now(timezone.utc)
+    LAST_AUTO_DISPATCH[profile_id] = time.monotonic()
     db.commit()
 
     try:
@@ -2188,6 +2213,248 @@ async def stop_profile_monitor(
         "status": profile.status,
         "cancel_result": cancel_result,
     }
+
+
+ACTIVE_GH_STATUSES = {"queued", "in_progress", "waiting", "pending", "requested"}
+
+
+async def list_active_github_profile_ids(client: httpx.AsyncClient) -> Optional[set[str]]:
+    """Returns profile IDs that currently have an active GitHub Actions run, or None on API failure."""
+    runs_url = (
+        f"https://api.github.com/repos/{GH_OWNER}/{GH_REPO}"
+        f"/actions/workflows/{GH_WORKFLOW_FILE}/runs"
+    )
+    try:
+        resp = await client.get(
+            runs_url,
+            headers=github_headers(),
+            params={"branch": GH_REF, "per_page": 50},
+        )
+        if resp.status_code != 200:
+            logger.warning("GitHub active-runs check returned HTTP %s", resp.status_code)
+            return None
+        active_ids: set[str] = set()
+        for run in resp.json().get("workflow_runs", []):
+            if run.get("status") in ACTIVE_GH_STATUSES:
+                title = (run.get("display_title") or "").strip()
+                if title.startswith("Profile "):
+                    active_ids.add(title.removeprefix("Profile ").strip())
+        return active_ids
+    except Exception as exc:
+        logger.warning("GitHub active-runs check failed: %s", exc)
+        return None
+
+
+async def auto_recover_profile(
+    profile_id: str,
+    reason: str,
+    delay_seconds: float = 0.0,
+) -> None:
+    if not (GH_PAT and GH_OWNER and GH_REPO):
+        return
+
+    lock = RECOVERY_LOCKS.setdefault(profile_id, asyncio.Lock())
+    async with lock:
+        if delay_seconds > 0:
+            await asyncio.sleep(delay_seconds)
+
+        now_mono = time.monotonic()
+        if now_mono - LAST_AUTO_DISPATCH.get(profile_id, 0.0) < RECOVERY_COOLDOWN_SECONDS:
+            return
+
+        history = AUTO_RESTART_HISTORY.setdefault(profile_id, deque())
+        while history and now_mono - history[0] > RECOVERY_WINDOW_SECONDS:
+            history.popleft()
+        if len(history) >= RECOVERY_MAX_PER_WINDOW:
+            if now_mono - LAST_RATE_LIMIT_ALERT.get(profile_id, 0.0) >= RECOVERY_WINDOW_SECONDS:
+                LAST_RATE_LIMIT_ALERT[profile_id] = now_mono
+                msg = (
+                    f"Auto-recovery paused for profile {profile_id}: restarted "
+                    f"{RECOVERY_MAX_PER_WINDOW} times in {int(RECOVERY_WINDOW_SECONDS // 60)}m "
+                    f"({reason}). Check GitHub Actions status or billing."
+                )
+                logger.error(msg)
+                with SessionLocal() as db:
+                    note = add_notification(db, profile_id, "ERROR", msg)
+                    db.commit()
+                    note_id = note.id
+                await run_in_threadpool(send_push_for_notification, note_id)
+            return
+
+        with SessionLocal() as db:
+            profile = db.query(Profile).filter(Profile.id == profile_id).first()
+            if not profile or profile.status != "RUNNING":
+                return
+
+        dispatch_url = (
+            f"https://api.github.com/repos/{GH_OWNER}/{GH_REPO}"
+            f"/actions/workflows/{GH_WORKFLOW_FILE}/dispatches"
+        )
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            active_ids = await list_active_github_profile_ids(client)
+            if active_ids is None:
+                return  # GitHub API unreachable; never blind-dispatch
+            if profile_id in active_ids:
+                return  # Replacement run is already queued or running
+
+            # Re-verify profile wasn't stopped while querying GitHub
+            with SessionLocal() as db:
+                profile = db.query(Profile).filter(Profile.id == profile_id).first()
+                if not profile or profile.status != "RUNNING":
+                    return
+
+            resp = await client.post(
+                dispatch_url,
+                headers=github_headers(),
+                json={"ref": GH_REF, "inputs": {"profile_id": profile_id}},
+            )
+            if resp.status_code not in (200, 201, 204):
+                logger.error(
+                    "Auto-recovery dispatch failed for profile %s (HTTP %s): %s",
+                    profile_id,
+                    resp.status_code,
+                    resp.text[:300],
+                )
+                return
+
+        now_mono = time.monotonic()
+        LAST_AUTO_DISPATCH[profile_id] = now_mono
+        history.append(now_mono)
+        msg = f"Auto-recovered runner ({reason}); fresh workflow dispatched."
+        logger.warning("Profile %s: %s", profile_id, msg)
+
+        note_id = None
+        with SessionLocal() as db:
+            profile = db.query(Profile).filter(Profile.id == profile_id).first()
+            if profile and profile.status == "RUNNING":
+                profile.active_run_id = None
+                profile.current_stage = "RECOVERING"
+                profile.last_heartbeat_at = datetime.now(timezone.utc)
+                note = add_notification(db, profile_id, "BOT_STARTED", msg)
+                db.commit()
+                note_id = note.id
+                broadcast_sse(
+                    "profile_update",
+                    {"id": profile.id, "status": profile.status, "current_stage": profile.current_stage},
+                )
+        if note_id:
+            await run_in_threadpool(send_push_for_notification, note_id)
+
+
+async def runner_watchdog_loop() -> None:
+    """Layer 3 supervisor: checks every 30s for RUNNING profiles whose runner vanished."""
+    await asyncio.sleep(45)
+    while True:
+        try:
+            if GH_PAT and GH_OWNER and GH_REPO:
+                now = datetime.now(timezone.utc)
+                now_mono = time.monotonic()
+                stale_ids: list[str] = []
+
+                with SessionLocal() as db:
+                    running = db.query(Profile).filter(Profile.status == "RUNNING").all()
+                    for p in running:
+                        if now_mono - LAST_AUTO_DISPATCH.get(p.id, 0.0) < WATCHDOG_STALE_SECONDS:
+                            continue
+                        if p.last_heartbeat_at is not None:
+                            age = (now - utc_datetime(p.last_heartbeat_at)).total_seconds()
+                            if age > WATCHDOG_STALE_SECONDS:
+                                stale_ids.append(p.id)
+                        elif p.updated_at is not None:
+                            age = (now - utc_datetime(p.updated_at)).total_seconds()
+                            if age > WATCHDOG_STALE_SECONDS + 30:
+                                stale_ids.append(p.id)
+
+                if stale_ids:
+                    async with httpx.AsyncClient(timeout=20.0) as client:
+                        active_ids = await list_active_github_profile_ids(client)
+                    if active_ids is not None:
+                        for pid in stale_ids:
+                            if pid not in active_ids:
+                                await auto_recover_profile(
+                                    pid,
+                                    f"no heartbeat >{WATCHDOG_STALE_SECONDS}s and no active GitHub run",
+                                    delay_seconds=0.0,
+                                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Runner watchdog cycle failed")
+
+        await asyncio.sleep(30)
+
+
+@app.get("/health", include_in_schema=False)
+def health_check():
+    return {"ok": True}
+
+
+@app.post("/api/github/webhook", include_in_schema=False)
+async def github_workflow_webhook(
+    request: Request,
+    x_github_event: Optional[str] = Header(default=None),
+    x_hub_signature_256: Optional[str] = Header(default=None),
+):
+    if not GH_WEBHOOK_SECRET:
+        raise HTTPException(status_code=503, detail="GH_WEBHOOK_SECRET is not configured")
+
+    body = await request.body()
+    expected_sig = "sha256=" + hmac.new(
+        GH_WEBHOOK_SECRET.encode("utf-8"),
+        body,
+        hashlib.sha256,
+    ).hexdigest()
+    if not x_hub_signature_256 or not hmac.compare_digest(expected_sig, x_hub_signature_256):
+        raise HTTPException(status_code=401, detail="Invalid webhook signature")
+
+    if x_github_event == "ping":
+        return {"ok": True, "event": "ping"}
+    if x_github_event != "workflow_run":
+        return {"ok": True, "ignored": x_github_event}
+
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
+
+    if payload.get("action") != "completed":
+        return {"ok": True, "ignored_action": payload.get("action")}
+
+    wf_run = payload.get("workflow_run") or {}
+    wf_path = (wf_run.get("path") or "").strip()
+    wf_name = (wf_run.get("name") or "").strip()
+    if wf_name != "check-slots" and not wf_path.endswith(f"/{GH_WORKFLOW_FILE}"):
+        return {"ok": True, "ignored_workflow": wf_name or wf_path}
+
+    run_id = str(wf_run.get("id") or "")
+    conclusion = (wf_run.get("conclusion") or "unknown").strip()
+    title = (wf_run.get("display_title") or "").strip()
+
+    profile_id: Optional[str] = None
+    with SessionLocal() as db:
+        if run_id:
+            by_run = db.query(Profile.id).filter(Profile.active_run_id == run_id).first()
+            if by_run:
+                profile_id = by_run[0]
+        if not profile_id and title.startswith("Profile "):
+            candidate = title.removeprefix("Profile ").strip()
+            exists = db.query(Profile.id).filter(Profile.id == candidate).first()
+            if exists:
+                profile_id = exists[0]
+
+    if not profile_id:
+        return {"ok": True, "matched": False}
+
+    # Wait briefly so check.yml's own self-chain can queue first; if not queued, Render dispatches immediately
+    delay = 12.0 if conclusion == "success" else 5.0
+    asyncio.create_task(
+        auto_recover_profile(
+            profile_id,
+            f"GitHub run {run_id} ended ({conclusion})",
+            delay_seconds=delay,
+        )
+    )
+    return {"ok": True, "matched": True, "profile_id": profile_id, "conclusion": conclusion}
 
 
 @app.get("/profile/{profile_id}", include_in_schema=False)

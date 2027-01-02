@@ -18,21 +18,22 @@ if DATABASE_URL.startswith("postgres://"):
 
 engine_kwargs = {
     "pool_pre_ping": True,   # Tests & replaces dead DB connections before checkout
-    "pool_recycle": 300,     # Recycles idle connections every 5 min before Render drops them
-    "pool_size": 5,
-    "max_overflow": 10,
+    "pool_recycle": 300,     # Recycles idle connections every 5 min before pooler drops them
+    "pool_size": 4,          # Stays safely under Supabase Free's 15-client Session pooler cap
+    "max_overflow": 3,
 }
 
 if DATABASE_URL.startswith("postgresql"):
-    # External Render Postgres URLs require SSL; internal URLs work with 'prefer'
-    ssl_mode = "require" if ".render.com" in DATABASE_URL else "prefer"
-    engine_kwargs["connect_args"] = {
-        "sslmode": ssl_mode,
+    connect_args = {
         "keepalives": 1,
         "keepalives_idle": 30,
         "keepalives_interval": 10,
         "keepalives_count": 5,
     }
+    if "sslmode=" not in DATABASE_URL:
+        needs_ssl = ".render.com" in DATABASE_URL or ".supabase.com" in DATABASE_URL
+        connect_args["sslmode"] = "require" if needs_ssl else "prefer"
+    engine_kwargs["connect_args"] = connect_args
 
 engine = create_engine(DATABASE_URL, **engine_kwargs)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
