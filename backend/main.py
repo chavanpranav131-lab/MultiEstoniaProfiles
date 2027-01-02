@@ -317,8 +317,11 @@ def add_notification(
 
 PUSH_ALERT_PREFERENCES = {
     "SLOT_DETECTED": "slot_detected",
+    "SLOT_TAKEN": "slot_detected",
     "BOOKED": "booked",
     "ERROR": "error",
+    "BOT_STARTED": None,
+    "BOT_STOPPED": None,
 }
 
 
@@ -326,22 +329,25 @@ def push_is_enabled(
     event_type: str,
     preferences: Optional[AlertPreferenceResponse],
 ) -> bool:
-    event_preference = PUSH_ALERT_PREFERENCES.get(event_type)
-    if not event_preference:
+    if event_type not in PUSH_ALERT_PREFERENCES:
         return False
-    if preferences and not getattr(preferences, event_preference):
+    event_preference = PUSH_ALERT_PREFERENCES[event_type]
+    if event_preference and preferences and not getattr(preferences, event_preference):
         return False
     if not preferences or not preferences.quiet_start or not preferences.quiet_end:
         return True
 
+    tz_name = (preferences.timezone or "UTC").strip()
+    if tz_name.lower() == "local":
+        tz_name = "UTC"
     try:
-        current_time = datetime.now(ZoneInfo(preferences.timezone or "UTC")).strftime("%H:%M")
+        current_time = datetime.now(ZoneInfo(tz_name)).strftime("%H:%M")
     except (ValueError, ZoneInfoNotFoundError):
         logger.warning(
-            "Invalid alert-preference timezone %r; skipping push notification",
+            "Invalid alert-preference timezone %r; falling back to UTC for push check",
             preferences.timezone,
         )
-        return False
+        current_time = datetime.now(ZoneInfo("UTC")).strftime("%H:%M")
     start = preferences.quiet_start
     end = preferences.quiet_end
     if start == end:
@@ -386,6 +392,9 @@ def send_push_for_notification(notification_id: int) -> None:
             }
         )
         subscription_records = db.query(PushSubscription).all()
+        if not subscription_records:
+            logger.warning("No push subscriptions saved in DB; skipping notification %s.", notification_id)
+            return
         for subscription_record in subscription_records:
             subscription = PushSubscriptionStored.model_validate(subscription_record)
             try:
@@ -400,7 +409,7 @@ def send_push_for_notification(notification_id: int) -> None:
                     data=payload,
                     vapid_private_key=PUSH_VAPID_PRIVATE_KEY,
                     vapid_claims={"sub": PUSH_VAPID_SUBJECT},
-                    ttl=60,
+                    ttl=3600,
                 )
             except WebPushException as exc:
                 if exc.response and exc.response.status_code in (404, 410):
