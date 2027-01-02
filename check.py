@@ -9,6 +9,7 @@ import io
 import os
 import re
 import shutil
+import signal
 import sys
 import threading
 import time
@@ -1366,8 +1367,19 @@ def main():
         time.sleep(stagger)
 
     start = time.time()
+    run_started_at = time.monotonic()
     last_no_dates_notice = 0.0
-    load_fails, waf_fails, booked = 0, 0, False
+    load_fails, waf_fails, booked, interrupted = 0, 0, False, False
+
+    def _handle_term(signum, _frame):
+        elapsed = int(time.monotonic() - run_started_at)
+        print(
+            f"[{time.strftime('%H:%M:%S')}] Received signal {signum} after {elapsed}s uptime "
+            "(GitHub Actions cancellation, timeout, or dashboard stop)."
+        )
+        raise KeyboardInterrupt()
+
+    signal.signal(signal.SIGTERM, _handle_term)
 
     with sync_playwright() as p:
         browser = launch_browser(p)
@@ -1537,6 +1549,14 @@ def main():
                     pass
                 context, page = create_fast_context(browser)
                 continue
+            except KeyboardInterrupt:
+                interrupted = True
+                elapsed = int(time.monotonic() - run_started_at)
+                print(
+                    f"[{time.strftime('%H:%M:%S')}] Runner canceled/interrupted after {elapsed}s uptime "
+                    "(leaving stopped.flag unset so check.yml verifies backend status)."
+                )
+                break
             except MonitoringStopped as e:
                 print(e)
                 _write_flag("stopped.flag", "profile stopped")
@@ -1551,7 +1571,7 @@ def main():
             time.sleep(max(0.5, INTERVAL - (time.time() - t0)))
 
         # Single shared 15s deadline for background uploads instead of 15s * N
-        join_deadline = time.monotonic() + 15.0
+        join_deadline = time.monotonic() + (2.0 if interrupted else 15.0)
         for t in upload_threads:
             remaining = join_deadline - time.monotonic()
             if remaining > 0:
